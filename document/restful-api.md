@@ -112,6 +112,10 @@ fields are `null`. Collections are sorted by tag or session ID.
 | GET | `/api/v1/connections` | `{"connections": [...]}`: active TCP sessions and UDP associations |
 | GET | `/api/v1/traffic` | `{"inbounds": [...]}`: summed user traffic and active session counts per inbound |
 | GET | `/api/v1/tokio_metric` | Tokio runtime worker count, alive task count, and global queue depth |
+| GET | `/api/v1/fec_stats` | Aggregated 1-RTT GF(256) FEC & HARQ telemetry counters across active and closed connections |
+| GET | `/api/v1/fec_history` | `{"samples": [...]}`: up to 1,440 per-minute FEC telemetry samples (24-hour ring buffer) |
+| GET | `/api/v1/health` | Process health (`"ok"` or `"degraded"`), uptime, active connection counts, and 100 ms UDP loopback self-check |
+| GET | `/fec` | Built-in HTML FEC monitoring dashboard (HTML served without auth; API fetches use the configured bearer token) |
 | GET | `/api/v1/memory` | jemalloc allocator statistics; requires `jemalloc` |
 | POST | `/api/v1/memory/profile` | Download a jemalloc heap profile; requires `mem-profile` |
 | GET | `/api/v1/memory/profile/status` | Current sampling state as `{"active":true}` or `{"active":false}`; requires `mem-profile` |
@@ -126,6 +130,9 @@ curl http://127.0.0.1:9090/api/v1/outbounds
 curl http://127.0.0.1:9090/api/v1/connections
 curl http://127.0.0.1:9090/api/v1/traffic
 curl http://127.0.0.1:9090/api/v1/tokio_metric
+curl http://127.0.0.1:9090/api/v1/fec_stats
+curl http://127.0.0.1:9090/api/v1/fec_history
+curl http://127.0.0.1:9090/api/v1/health
 curl http://127.0.0.1:9090/api/v1/memory
 curl -H 'Content-Type: application/json' \
   -d '{"url":"http://example.com/","timeout_ms":10000}' \
@@ -152,6 +159,58 @@ current-thread runtime). `num_alive_tasks` counts tasks that have been spawned
 and have not yet exited, including API and background tasks. `global_queue_depth`
 counts tasks waiting in the global scheduler queue, excluding worker-local
 queues. These are live measurements and may change while the response is built.
+
+## FEC telemetry and health
+
+`GET /api/v1/fec_stats` returns an aggregated `FecStatsSnapshot` covering both
+currently active connections and totals retained from closed connections:
+
+```json
+{
+  "active_connections": 2,
+  "active_fec_connections": 2,
+  "max_loss_ewma": 0.18,
+  "max_target_redundancy": 0.225,
+  "fec_src_tx": 100000,
+  "fec_repair_tx": 22000,
+  "fec_feedback_tx": 500,
+  "fec_src_rx": 12000,
+  "fec_repair_rx": 150,
+  "fec_feedback_rx": 48000,
+  "recovered_packets": 18,
+  "harq_cancelled_streams": 4200,
+  "suppressed_duplicates": 18,
+  "dropped_oversized_repairs": 0,
+  "suppressed_congestion_events": 380,
+  "policer_backoff_events": 0
+}
+```
+
+`GET /api/v1/fec_history` returns `{"samples": [...]}` with up to `1440`
+60-second entries (24 hours). Each sample contains:
+`ts_unix`, `active_connections`, `active_fec_connections`, `max_loss_ewma`,
+`max_target_redundancy`, `fec_src_tx_delta`, `fec_repair_tx_delta`,
+`recovered_delta`, `harq_cancelled_delta`, `suppressed_congestion_delta`, and
+`policer_backoff_delta`.
+
+`GET /api/v1/health` runs a 100 ms local UDP loopback self-check and returns:
+
+```json
+{
+  "status": "ok",
+  "uptime_secs": 3600,
+  "active_connections": 2,
+  "active_fec_connections": 2,
+  "udp_loopback_ok": true
+}
+```
+
+When the UDP loopback check fails, `status` changes to `"degraded"` and
+`udp_loopback_ok` is `false`.
+
+`GET /fec` serves the built-in HTML FEC monitoring dashboard (the HTML page
+itself is returned without bearer auth; the page attaches the configured bearer
+token to its `/api/v1/*` requests).
 
 ## Selector outbounds
 

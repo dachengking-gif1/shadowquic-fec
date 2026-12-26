@@ -10,9 +10,9 @@
 
 | 模块目录 | 职责定位 | 关键改造点 |
 | --- | --- | --- |
-| `rustls-jls/` | TLS 1.3 与 JLS（伪随机数鉴权 + SNI 伪装转发）密码学栈 | 后量子混合密钥交换 `X25519MLKEM768`、Chrome TLS 扩展拟态（GREASE ECH / ALPS / Brotli / 扩展乱序）、双代滑动窗口 `ClientHello.random` 防重放过滤器 |
-| `quinn-proto-jls/` | QUIC 协议状态机与报文封装引擎 | Chrome `Initial` 报文特征（`1250` 字节对齐、起始包号 `1`、`QuicChaosProtector` 帧切片乱序）、服务端紧凑粘连回包（取消 `Server Initial` 零填充并与 `Handshake` 同包粘连）、早期流长度随机抖动 |
-| `shadowquic/` | 代理协议编解码、连接池调度与入站/出站实现 | `H3SettingsPreface` 控制帧拟态、上游真实服务器 `Server Initial` 起始包号自动探测学习、按需建连与 30 秒空闲自动断开归零、平滑五元组轮换与优雅排空、512 深度 UDP 突发队列 |
+| `rustls-jls/` | TLS 1.3 与 JLS（伪随机数鉴权 + SNI 伪装转发）密码学栈 | 后量子混合密钥交换 `X25519MLKEM768`、Chrome 155 TLS 扩展拟态（ML-DSA 签名算法、`trust_anchors 0xca34`、GREASE ECH / ALPS / Brotli / 扩展乱序）、双代滑动窗口 `ClientHello.random` 防重放过滤器、`Tls13ClientSessionValue` 持久化序列化（`to_persist_bytes` / `from_persist_bytes`） |
+| `quinn-proto-jls/` | QUIC 协议状态机与报文封装引擎 | Chrome `Initial` 报文特征（`1250` 字节对齐、起始包号 `1`、`QuicChaosProtector` 帧切片乱序）、服务端紧凑粘连回包（取消 `Server Initial` 零填充并与 `Handshake` 同包粘连）、早期流长度随机抖动、1-RTT GF(256) Cauchy 滑动窗口 FEC（`0x3ec0`/`0x3ec1`/`0x3ec2`）、HARQ 反馈与 BBR 误降速抑制、交付率限速器退让（Policer Backoff）、填充后延迟 `FEC_SRC` 编码与 `MIN_PACKET_SPACE` 小包 GSO 保护 |
+| `shadowquic/` | 代理协议编解码、连接池调度与入站/出站实现 | `H3SettingsPreface` 控制帧拟态、`EnableFec`（`0x02`）能力协商、`upstream_mimic` 证书链 Brotli 长度 / SCID / 传输参数校准、AES-256-GCM 持久化 0-RTT `session-cache` + 5s 握手超时兜底、按需建连与 30 秒空闲自动断开归零、平滑五元组轮换与优雅排空、512 深度 UDP 突发队列、REST `/api/v1/fec_stats` / `/api/v1/fec_history` / `/api/v1/health` 与 `/fec` 仪表盘 |
 
 ---
 
@@ -51,6 +51,7 @@ ShadowQUIC 运行在已完成 JLS 鉴权的 QUIC 连接之上，连接内不再�
 - **`OPCODE = 0x01`（连接级扩展 `ExtOpcodeConn`）**
   - `0x00`（`GetConnStats`）：查询对端 QUIC 丢包数、发包数、RTT 与当前路径 MTU。
   - `0x01`（`H3SettingsPreface`，**本次魔改新增**）：连接建立初期在首条双向流上交换仿真 HTTP/3 `SETTINGS` 与 QPACK 控制流序言帧（客户端发送 `23` 字节 Chrome 特征 `SETTINGS`，服务端回复 `20` 字节标准 H3 `SETTINGS`），使连接刚建立时的早期 1-RTT 帧长度和收发时序贴合真实浏览器打开网页时的 HTTP/3 控制流行为。
+  - `0x02`（`EnableFec(u8)`，**本次魔改新增**）：协商 1-RTT GF(256) FEC + HARQ 能力（载荷为协议版本号，当前为 `1`）。若对端未开启 `fec.enabled: true` 或为原版 ShadowQUIC 节点，会自动优雅降级关闭 FEC，保持完全向后兼容。
 - **`OPCODE = 0x02`（用户管理扩展 `ExtOpcodeUser`）**：支持在线增删用户与流量统计（仅 `admin` 前缀认证用户可调用）。
 
 ---
@@ -77,10 +78,10 @@ ShadowQUIC 运行在已完成 JLS 鉴权的 QUIC 连接之上，连接内不再�
 - **后量子混合密钥交换（`X25519MLKEM768`）**：
   在 `rustls-jls` 中实现了纯 Rust FIPS 203 `ML-KEM-768` 与 `X25519` 组合的混合密钥组（`0x11ec`），并在 `key_share` 扩展中同时提供 `1216` 字节 `X25519MLKEM768` 公钥与 `32` 字节 `X25519` 传统公钥回退，支持的曲线组顺序锁定为 `[X25519MLKEM768, X25519, secp256r1, secp384r1]`。
 - **密码套件与签名算法顺序**：
-  密码套件固定为 `[TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256]`；签名算法列表严格匹配 BoringSSL/Chrome 9 项签名方案列表。
+  密码套件固定为 `[TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256]`；签名算法列表对齐 **Chrome 155**（含后量子 ML-DSA 及经典 RSA/ECDSA/Ed25519 方案）。
 - **Chrome 专属 TLS 扩展集合与随机乱序**：
   - 自动生成并挂载符合 RFC 草案格式的 **GREASE ECH**（`encrypted_client_hello`）扩展；
-  - 携带新版 **ALPS**（`application_settings_new`，与 `alpn: ["h3"]` 联动）及 **Brotli 证书压缩声明**（`compress_certificate`）；
+  - 携带新版 **ALPS**（`application_settings_new`，`0x44cd`，与 `alpn: ["h3"]` 联动）、**`trust_anchors`（`0xca34`）** 及 **Brotli 证书压缩声明**（`compress_certificate`）；
   - 剔除真实 Chrome 在 QUIC 中绝不会发送的冗余扩展（如 `extended_master_secret`、OCSP `status_request`、`ec_point_formats`、CA hints）；
   - 启用 TLS 扩展顺序随机洗牌（保持 PSK 扩展位于末尾）。
 
@@ -101,8 +102,8 @@ ShadowQUIC 依赖 JLS 在 TLS 1.3 `ClientHello.random`（32 字节）与连接 I
 
 即便客户端伪装得再像 Chrome，如果服务端回包带有明显的 `quinn` 默认痕迹，双向流量分析仍能识别异常。为此服务端默认开启了三项底层消除机制：
 
-1. **启动自动探测学习上游起始包号（`probe_upstream_server_initial_pn`）**
-   不同大厂 QUIC 服务器的 `Server Initial` 起始包号不同（例如 Apple CDN 从 `0` 开始，Google GFE 从 `1` 开始）。服务端启动时会自动向配置的 `jls-upstream` 发送一个真实的 QUIC Initial 探测包，利用标准 RFC 9001 初始密钥解开回包头保護，提取真实上游的 `Server Initial` 起始包号并写入 `server_initial_start_pn`，确保正常连接与回退连接的起始包号完全一致。
+1. **启动自动探测学习上游指纹（`upstream_mimic`）**
+   不同大厂 QUIC 服务器的 `Server Initial` 起始包号、SCID 长度、证书链 Brotli 压缩体积及传输参数各不相同（例如 Apple CDN 起始包号从 `0` 开始，Google GFE 从 `1` 开始）。服务端启动时会自动向配置的 `jls-upstream` 发送真实 QUIC Initial 探测包，提取起始包号、SCID 长度与部分传输参数并校准回包证书链的 Brotli 压缩长度，使正常连接与回退连接在握手阶段尽量保持一致。
 2. **取消 `Server Initial` 零填充并与 `Handshake` 紧凑同包粘连（`realistic_server_initial`）**
    原生 `quinn` 会把 `Server Initial` 强行补 `0x00` 填满整个 UDP 包，导致握手回包膨胀且结构异于主流 CDN。改造后服务端取消了 `Server Initial` 尾部的零字节填充，在装完真实的 `ACK + ServerHello`（含后量子 `1120` 字节密文）后，直接在**同一个 UDP 数据报**尾部紧挨着粘连 `0xe0` 开头的 `Server Handshake` 加密包，与主流 HTTP/3 服务器回包结构完全一致。
 3. **早期数据流随机填充抖动（`early_data_jitter`）与去除 `quinn` 暴露参数**
@@ -117,7 +118,8 @@ ShadowQUIC 依赖 JLS 在 TLS 1.3 `ClientHello.random`（32 字节）与连接 I
 1. **零流量零连接（无隐式心跳保活）**
    - `keep-alive-interval` 默认设为 `0`（关闭），`chrome-parrot: true` 也不会注入后台心跳。
    - 程序刚启动、或者家里连续 **30 秒**没有任何真实代理流量时，QUIC 连接会自然空闲超时断开；后台回收协程随即调用 `close_endpoint()` 释放本地 UDP 端口并清空缓存槽位，此时进程持有的远程 UDP 套接字数量为 **`0`**，链路上无任何往返包。
-   - 当手机或电脑再次发起请求时，依托内存缓存的 TLS Session Ticket 通过 **0-RTT** 在全新随机本地 UDP 源端口上瞬间恢复连接并携带首包业务数据发出；若因长时间闲置或服务端重启导致旧票据失效触发 `0-RTT rejected`，客户端会自动将已读取的首包业务数据无缝重放到刚握手完成的 **1-RTT** 流上，零报错、零丢字节完成恢复。
+   - 当手机或电脑再次发起请求时，依托内存或磁盘持久化缓存（可选 `session-cache`）的 TLS 1.3 Session Ticket 通过 **0-RTT** 在全新随机本地 UDP 源端口上瞬间恢复连接并携带首包业务数据发出；若因长时间闲置或服务端重启导致旧票据失效触发 `0-RTT rejected`，客户端会自动将已读取的首包业务数据无缝重放到刚握手完成的 **1-RTT** 流上，零报错、零丢字节完成恢复。
+   - **加密持久化 0-RTT 会话缓存（`session-cache`，仅客户端）**：配置路径后，使用基于凭证派生的 **AES-256-GCM** 密钥将 TLS 1.3 会话票据及温启动 RTT / 物理丢包估值（丢包估值 TTL `2` 小时）原子写入磁盘；票据出队采用 **LIFO（最新优先）**，任意路径遇到 `ZeroRttRejected` 时通过 `evict_tickets_before` 淘汰旧票据（保留 1-RTT 回退刚拿到的新票据），并对未确认 0-RTT 握手增加 **`5` 秒超时兜底**，防止服务端重启后首请求长时间卡顿。
    - 当日志级别为默认的 `warn` 且客户端未开启本地 `restful-api` 时，自动关闭每 10 秒一次的 `GetConnStats` 控制流轮询小包，确保隧道内 100% 只有纯粹的真实业务流量。
 2. **多连接并发分流（`max-connections`）**
    支持配置多个并行槽位（如 `max-connections: 2`），新会话按轮询（Round-Robin）分配到不同槽位上，每个槽位独立绑定不同的本地 UDP 源端口，避免高并发流量集中在单一 UDP 五元组触发运营商 QoS 限速。
@@ -135,6 +137,25 @@ ShadowQUIC 依赖 JLS 在 TLS 1.3 `ClientHello.random`（32 字节）与连接 I
    - 开启 `chrome-parrot: true` 时，客户端握手起步包长固定锁定为 `1250` 字节以保证指纹一致，握手完成后通过 DPLPMTUD 自动向上探测；
    - 若配置了 `max-mtu`（或显式设置了大于 `1250` 的 `initial-mtu`），探测上限会被安全钳制在该值以内；
    - 家宽 PPPoE 环境（物理链路层上限 `1492` 字节，扣除 `20B IPv4 + 8B UDP = 28B` 后最大 UDP 载荷为 `1464` 字节）下，下行自动探测稳定在 **`1452` 字节**（对应内层最大单包 QUIC/UDP 净荷约 `1422` 字节），兼顾零分片与满速吞吐。
+
+### 6. 1-RTT GF(256) 自适应前向纠错（FEC）与 HARQ
+
+为对抗跨境晚高峰 UDP 丢包而不引入固定带宽浪费，项目在 `quinn-proto-jls` 内实现了私有 1-RTT 前向纠错子层，**仅在客户端与服务端同时配置 `fec.enabled: true` 并通过 `EnableFec(1)` 协商成功后生效**：
+
+1. **私有 1-RTT 帧类型（绝不出现在 Initial / Handshake / 0-RTT）**
+   - `FEC_SRC = 0x3ec0`（ack-eliciting）：标记受保护的 1-RTT 源包序号（`source_id`）；
+   - `FEC_REPAIR = 0x3ec1`（ack-eliciting）：携带基于 GF(256) Cauchy 系数生成的滑动窗口线性组合修复包（`base_id`、`window_len`、`seed`、`data`）；
+   - `FEC_FEEDBACK = 0x3ec2`（non-ack-eliciting）：回传 `cumulative_id`、32 位 `recovered_mask` 与 32 位 `missing_mask`。
+2. **编码、调度与拥塞保护**
+   - **滑动窗口与尾包保护**：`window-size` 支持 `2..=24`（默认 `16`），`tail-repair: true` 在突发队列排空时补发尾包修复帧；
+   - **自适应与固定模式**：`mode: adaptive`（默认）根据物理丢包 EWMA 动态调整冗余率，上限为 `max-redundancy`（`0.0..=0.50`，默认 `0.25`）；大流物理丢包 `>= 2%` 启动、交互/小包 QoS 分级 `>= 0.5%` 启动，低丢包期自动降为 `0%`；`mode: fixed` 使用 `fixed-redundancy`；
+   - **HARQ 与 BBR 误降速抑制**：接收端原地恢复丢失源包后立即通过 `FEC_FEEDBACK` 回报；针对孤立单包位于窗口头且 `cumulative_id` 已被推进的情况，`take_feedback` 会最多回退 `16` 个 ID 保留 `recovered_mask`（同时保证后半 `16` 位完整上报活跃空洞），使发送端能及时取消对应 `STREAM` 无用重传并抑制 BBR 误降速；
+   - **交付率限速器退让（Policer Backoff）与路径迁移**：检测到发包提速但交付率持平（典型 ISP/云厂商令牌桶限速）时自动温和降低大流冗余（保留交互流保护底线），并在路径迁移时重置 RTT 基线与清理超长待发修复包。
+3. **高丢包 GSO 稳定性加固**
+   - `FEC_SRC` 源包符号推迟至 `PacketBuilder::finish_with_fec`（全部填充完成后、加密前）按最终明文精确编码；
+   - GSO 组批遇到短于 `segment_size` 的 `FEC_SRC` 包时提前截断批次，避免尾随补零；
+   - `poll_transmit` 首包小于 `MIN_PACKET_SPACE`（`81` 字节，如独立 `FEC_FEEDBACK` 小包）时直接单包发送，防止压缩后续 GSO 批尺寸；
+   - 解码异常恢复负载降级为 `warn!` 跳过，避免单个畸形帧导致整条 QUIC 连接关闭。
 
 ---
 
@@ -154,7 +175,8 @@ outbound:
   password: "YOUR_PASSWORD"
   server-name: "gateway.icloud.com"   # 必须与服务端 jls-upstream 域名一致
   alpn: ["h3"]
-  chrome-parrot: true                 # 开启 Chrome QUIC + TLS + PQ 指纹拟态（握手起步包长自动锁定 1250）
+  chrome-parrot: true                 # 开启 Chrome 155 QUIC + TLS + PQ 指纹拟态（握手起步包长自动锁定 1250）
+  session-cache: "/tmp/shadowquic-session.bin" # AES-256-GCM 加密持久化 0-RTT 票据与温启动 RTT/丢包估值
   max-connections: 2                  # 最多保持 2 条并行 QUIC 隧道（不同本地 UDP 端口）
   connection-rotate-secs: 1200        # 活跃时约每 20 分钟（±15% 随机抖动）平滑换新端口
   # keep-alive-interval: 0            # 默认即为 0（关闭保活，30 秒无流量自动断开并释放全部 UDP 端口）
@@ -167,6 +189,13 @@ outbound:
   gso: true
   over-stream: false                  # UDP 走原生 QUIC Datagram，低延迟无队头阻塞
   fw-mark: 255                        # OpenWrt 路由器配合 PassWall / PassWall2 本机透明代理时必填，防止死循环
+  fec:
+    enabled: true                     # 需客户端与服务端同时开启才会生效
+    mode: adaptive                    # adaptive | fixed
+    max-redundancy: 0.35              # 0.0..=0.50（默认 0.25）
+    window-size: 16                   # 2..=24（默认 16）
+    tail-repair: true
+    harq: true
 
 log-level: warn
 ```
@@ -181,7 +210,7 @@ inbound:
     - username: "YOUR_USERNAME"
       password: "YOUR_PASSWORD"
   jls-upstream:
-    addr: "gateway.icloud.com:443"    # 启动时自动探测学习该上游的 Server Initial 起始包号，鉴权失败透明回退至此
+    addr: "gateway.icloud.com:443"    # 启动时自动探测学习该上游的指纹特征，鉴权失败透明回退至此
   alpn: ["h3"]
   initial-mtu: 1360
   min-mtu: 1280
@@ -190,6 +219,13 @@ inbound:
   congestion-control: bbr
   zero-rtt: true
   gso: true
+  fec:
+    enabled: true                     # 需客户端与服务端同时开启才会生效
+    mode: adaptive                    # adaptive | fixed
+    max-redundancy: 0.35              # 0.0..=0.50（默认 0.25）
+    window-size: 16                   # 2..=24（默认 16）
+    tail-repair: true
+    harq: true
 
 outbound:
   type: direct
@@ -263,13 +299,19 @@ server {
 所有魔改特性均配有自动化单元与报文级解密校验测试（位于 `shadowquic/src/shadowquic/quinn_wrapper/wrapper.rs` 等模块），修改代码后可通过以下命令一键核验：
 
 ```bash
-# 1. 运行全量库测试（含 Chrome ClientHello 逐字节校验、后量子密钥协商、Server Initial 粘连解密、防重放、0-RTT 被拒无损重放、端口轮换回收与 30s 空闲自动断连测试）
+# 1. 运行 quinn-proto-jls 协议栈单元测试（含 GF(256) 编解码、单包窗口头 HARQ 反馈、Policer Backoff）
+cargo test --manifest-path quinn-proto-jls/Cargo.toml --lib
+
+# 2. 运行全量库测试（含 Chrome ClientHello 逐字节校验、后量子密钥协商、Server Initial 粘连解密、防重放、0-RTT 被拒无损重放、持久化 session-cache 淘汰与 30s 空闲自动断连测试）
 cargo test -p shadowquic --lib
 
-# 2. 单独运行魔改协议与指纹拟态专项测试
+# 3. 运行 FEC 丢包恢复与多流变长 GSO 回归集成测试
+cargo test -p shadowquic --test fec_loss_recovery -- --nocapture
+
+# 4. 单独运行魔改协议与指纹拟态专项测试
 cargo test -p shadowquic --lib quinn_wrapper::wrapper::tests
 
-# 3. 代码格式与静态检查
+# 5. 代码格式与静态检查
 cargo fmt --all -- --check
 cargo clippy -p shadowquic --all-targets
 ```

@@ -15,6 +15,14 @@ inbounds:
     congestion-control: bbr
     zero-rtt: true
     gso: true # Enable Quinn Generic Segmentation Offload (GSO)
+    # fec: # Optional 1-RTT GF(256) sliding-window FEC + HARQ (must also be enabled on client)
+    #   enabled: true
+    #   mode: adaptive # adaptive | fixed
+    #   max-redundancy: 0.25 # 0.0..=0.50 (default 0.25)
+    #   fixed-redundancy: 0.20 # used when mode is fixed (0.0..=0.50, default 0.20)
+    #   window-size: 16 # 2..=24 (default 16)
+    #   tail-repair: true # emit repair symbol when outgoing burst drains (default true)
+    #   harq: true # incremental HARQ feedback and retransmit cancellation (default true)
 outbounds:
   - tag: direct-outbound
     type: direct
