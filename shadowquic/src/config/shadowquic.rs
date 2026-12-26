@@ -342,6 +342,7 @@ impl Default for ShadowQuicClientCfg {
             username: Default::default(),
             addr: Default::default(),
             extra_addrs: Vec::new(),
+            multi_addr_mode: MultiAddrMode::Failover,
             server_name: Default::default(),
             alpn: Default::default(),
             initial_mtu: default_initial_mtu(),
@@ -392,6 +393,18 @@ impl Default for BrutalParams {
     }
 }
 
+/// Scheduling strategy when `extra-addrs` (or dual-stack DNS) yields multiple server addresses.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum MultiAddrMode {
+    /// Route all pool slots to the primary `addr` while healthy; fail over to `extra-addrs`
+    /// only when the primary fails or enters cooldown, and fail back once cooldown expires.
+    #[default]
+    Failover,
+    /// Spread pool slots across `addr` and `extra-addrs` concurrently (active-active).
+    ActiveActive,
+}
+
 /// Shadowquic outbound configuration
 ///   
 /// example:
@@ -423,6 +436,10 @@ pub struct ShadowQuicClientCfg {
     /// used for dual-stack racing, automatic blackhole failover, and dynamic health routing.
     #[serde(default)]
     pub extra_addrs: Vec<String>,
+    /// Multi-address scheduling mode when `extra-addrs` or dual-stack DNS provides multiple targets.
+    /// Defaults to `failover` (primary `addr` for all slots; `extra-addrs` as automatic hot standby).
+    #[serde(default)]
+    pub multi_addr_mode: MultiAddrMode,
     /// Server name, must be the same as the server jls_upstream
     /// domain name
     pub server_name: String,

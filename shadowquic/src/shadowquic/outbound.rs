@@ -24,7 +24,7 @@ const ADDR_COOLDOWN_MAX_SECS: u64 = 300;
 
 use crate::{
     Outbound,
-    config::{AuthUser, ShadowQuicClientCfg},
+    config::{AuthUser, MultiAddrMode, ShadowQuicClientCfg},
     dns::ResolverManager,
     error::SError,
     msgs::squic::{SQExtError, UserStats},
@@ -45,7 +45,6 @@ struct AddrHealth {
 }
 
 impl AddrHealth {
-    #[cfg(test)]
     fn is_cooling(&self, now: Instant) -> bool {
         self.cooldown_until.is_some_and(|until| now < until)
     }
@@ -77,6 +76,7 @@ fn order_candidates_with_health(
     candidates: &[SocketAddr],
     health: &HashMap<SocketAddr, AddrHealth>,
     slot_idx: usize,
+    mode: MultiAddrMode,
     now: Instant,
 ) -> Vec<SocketAddr> {
     let mut healthy = Vec::new();
@@ -92,7 +92,7 @@ fn order_candidates_with_health(
         healthy.push(addr);
     }
     cooling.sort_by_key(|(until, _)| *until);
-    if !healthy.is_empty() {
+    if mode == MultiAddrMode::ActiveActive && !healthy.is_empty() {
         let shift = slot_idx % healthy.len();
         healthy.rotate_left(shift);
     }
@@ -105,7 +105,7 @@ struct PooledSlot {
     endpoint: Arc<EndClient>,
     active_streams: Arc<AtomicUsize>,
     rotate_at: Option<Instant>,
-    #[allow(dead_code)]
+    primary_addr: SocketAddr,
     remote_addr: SocketAddr,
 }
 
@@ -326,12 +326,19 @@ impl ShadowQuicClient {
         &self,
         slot_idx: usize,
         slot_mutex: &Arc<Mutex<Option<PooledSlot>>>,
-    ) -> Result<(ShadowQuicConn, Arc<EndClient>, SocketAddr), SError> {
+    ) -> Result<(ShadowQuicConn, Arc<EndClient>, SocketAddr, SocketAddr), SError> {
         let candidates = self.resolve_candidate_addrs().await?;
+        let primary_addr = candidates[0];
         let multi = candidates.len() > 1;
         let ordered = {
             let health = self.addr_health.lock().unwrap_or_else(|e| e.into_inner());
-            order_candidates_with_health(&candidates, &health, slot_idx, Instant::now())
+            order_candidates_with_health(
+                &candidates,
+                &health,
+                slot_idx,
+                self.config.multi_addr_mode,
+                Instant::now(),
+            )
         };
         let connect_timeout = if multi {
             MULTI_ADDR_CONNECT_TIMEOUT
@@ -662,7 +669,7 @@ impl ShadowQuicClient {
                     .in_current_span(),
                 );
             }
-            return Ok((conn, endpoint, addr));
+            return Ok((conn, endpoint, addr, primary_addr));
         }
 
         Err(last_err.unwrap_or_else(|| SError::DomainResolveFailed(self.config.addr.clone())))
@@ -673,7 +680,13 @@ impl ShadowQuicClient {
         let multi = candidates.len() > 1;
         let ordered = {
             let health = self.addr_health.lock().unwrap_or_else(|e| e.into_inner());
-            order_candidates_with_health(&candidates, &health, 0, Instant::now())
+            order_candidates_with_health(
+                &candidates,
+                &health,
+                0,
+                self.config.multi_addr_mode,
+                Instant::now(),
+            )
         };
         let connect_timeout = if multi {
             MULTI_ADDR_CONNECT_TIMEOUT
@@ -844,6 +857,26 @@ impl ShadowQuicClient {
                         "rotating quic connection to fresh UDP 5-tuple (draining existing streams)"
                     );
                     true
+                } else if self.config.multi_addr_mode == MultiAddrMode::Failover
+                    && slot.remote_addr != slot.primary_addr
+                {
+                    let primary_cooling = self
+                        .addr_health
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&slot.primary_addr)
+                        .is_some_and(|h| h.is_cooling(now));
+                    if !primary_cooling {
+                        info!(
+                            slot = idx,
+                            primary = %slot.primary_addr,
+                            backup = %slot.remote_addr,
+                            "primary address cooldown expired; failing back from standby (draining existing streams)"
+                        );
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
@@ -866,7 +899,8 @@ impl ShadowQuicClient {
                     );
                 }
             }
-            let (conn, endpoint, remote_addr) = self.connect_fresh_slot(idx, slot_mutex).await?;
+            let (conn, endpoint, remote_addr, primary_addr) =
+                self.connect_fresh_slot(idx, slot_mutex).await?;
             let rotate_at = self.next_rotation_deadline();
             let active_streams = Arc::new(AtomicUsize::new(0));
             let guard = ActiveStreamGuard::acquire(&active_streams);
@@ -875,6 +909,7 @@ impl ShadowQuicClient {
                 endpoint,
                 active_streams,
                 rotate_at,
+                primary_addr,
                 remote_addr,
             }) {
                 spawn_drain_retired_slot(old_slot);
@@ -1064,37 +1099,87 @@ mod tests {
         let mut health = HashMap::new();
         let t0 = Instant::now();
 
-        // Both healthy: slot 0 prefers a4, slot 1 rotates to a6.
+        // Failover mode (default): both slot 0 and slot 1 keep primary a4 while healthy.
         assert_eq!(
-            order_candidates_with_health(&candidates, &health, 0, t0),
+            order_candidates_with_health(&candidates, &health, 0, MultiAddrMode::Failover, t0),
             vec![a4, a6]
         );
         assert_eq!(
-            order_candidates_with_health(&candidates, &health, 1, t0),
+            order_candidates_with_health(&candidates, &health, 1, MultiAddrMode::Failover, t0),
+            vec![a4, a6]
+        );
+
+        // Active-active mode: slot 0 prefers a4, slot 1 rotates to a6.
+        assert_eq!(
+            order_candidates_with_health(&candidates, &health, 0, MultiAddrMode::ActiveActive, t0),
+            vec![a4, a6]
+        );
+        assert_eq!(
+            order_candidates_with_health(&candidates, &health, 1, MultiAddrMode::ActiveActive, t0),
             vec![a6, a4]
         );
 
-        // Mark a6 failed -> enters 30s cooldown, even slot 1 routes to a4 first.
-        let cd1 = health.entry(a6).or_default().record_failure(t0);
-        assert_eq!(cd1, Duration::from_secs(30));
+        // Mark primary a4 failed -> enters 30s cooldown, failover promotes backup a6.
+        let cd_p = health.entry(a4).or_default().record_failure(t0);
+        assert_eq!(cd_p, Duration::from_secs(30));
         assert_eq!(
-            order_candidates_with_health(&candidates, &health, 1, t0),
+            order_candidates_with_health(&candidates, &health, 0, MultiAddrMode::Failover, t0),
+            vec![a6, a4]
+        );
+        assert_eq!(
+            order_candidates_with_health(&candidates, &health, 1, MultiAddrMode::Failover, t0),
+            vec![a6, a4]
+        );
+        assert!(health[&a4].is_cooling(t0 + Duration::from_secs(10)));
+
+        // After primary cooldown expires, failover returns both slots to a4.
+        let recovered_p = t0 + Duration::from_secs(31);
+        assert!(!health[&a4].is_cooling(recovered_p));
+        assert_eq!(
+            order_candidates_with_health(
+                &candidates,
+                &health,
+                1,
+                MultiAddrMode::Failover,
+                recovered_p
+            ),
             vec![a4, a6]
         );
-        assert!(health[&a6].is_cooling(t0 + Duration::from_secs(10)));
+        health.entry(a4).or_default().record_success(recovered_p);
+
+        // Mark backup a6 failed -> enters 30s cooldown, active-active slot 1 routes to a4.
+        let cd1 = health.entry(a6).or_default().record_failure(recovered_p);
+        assert_eq!(cd1, Duration::from_secs(30));
+        assert_eq!(
+            order_candidates_with_health(
+                &candidates,
+                &health,
+                1,
+                MultiAddrMode::ActiveActive,
+                recovered_p
+            ),
+            vec![a4, a6]
+        );
+        assert!(health[&a6].is_cooling(recovered_p + Duration::from_secs(10)));
 
         // Exponential backoff on second failure -> 60s cooldown.
         let cd2 = health
             .entry(a6)
             .or_default()
-            .record_failure(t0 + Duration::from_secs(31));
+            .record_failure(recovered_p + Duration::from_secs(31));
         assert_eq!(cd2, Duration::from_secs(60));
 
         // After cooldown expires, a6 is healthy again.
-        let after = t0 + Duration::from_secs(92);
+        let after = recovered_p + Duration::from_secs(92);
         assert!(!health[&a6].is_cooling(after));
         assert_eq!(
-            order_candidates_with_health(&candidates, &health, 1, after),
+            order_candidates_with_health(
+                &candidates,
+                &health,
+                1,
+                MultiAddrMode::ActiveActive,
+                after
+            ),
             vec![a6, a4]
         );
 
