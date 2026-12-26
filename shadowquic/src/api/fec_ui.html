@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ShadowQuic FEC Dashboard</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1117;--card:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--green:#3fb950;--amber:#d29922;--red:#f85149;--blue:#58a6ff;--purple:#bc8cff}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:16px}
+h1{font-size:18px;margin:0;font-weight:600}
+.controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+input{background:var(--card);border:1px solid var(--border);color:var(--text);padding:6px 10px;border-radius:6px;width:220px}
+button{background:#238636;border:0;color:#fff;padding:6px 12px;border-radius:6px;cursor:pointer;font-weight:500}
+button.sec{background:var(--card);border:1px solid var(--border);color:var(--text)}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--border);background:var(--card)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.ok .dot{background:var(--green)}.warn .dot{background:var(--amber)}.err .dot{background:var(--red)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:10px;margin-bottom:14px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px}
+.label{font-size:12px;color:var(--muted);margin-bottom:4px}
+.val{font-size:22px;font-weight:650;font-variant-numeric:tabular-nums}
+.sub{font-size:11px;color:var(--muted);margin-top:2px}
+.charts{display:grid;grid-template-columns:1fr;gap:12px}
+@media(min-width:900px){.charts{grid-template-columns:1fr 1fr}}
+canvas{width:100%;height:220px;display:block;margin-top:8px}
+.msg{font-size:12px;color:var(--amber);min-height:16px}
+</style>
+</head>
+<body>
+<header>
+  <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+    <h1>ShadowQuic 1-RTT FEC Dashboard</h1>
+    <span id="healthBadge" class="badge"><span class="dot"></span><span id="healthText">checking…</span></span>
+  </div>
+  <div class="controls">
+    <input id="tok" type="password" placeholder="Bearer token (stored locally)">
+    <button onclick="saveToken()">Connect</button>
+    <button class="sec" onclick="refreshAll()">Refresh</button>
+  </div>
+</header>
+<div id="errMsg" class="msg"></div>
+<div class="grid">
+  <div class="card"><div class="label">Active FEC Conns</div><div id="vConns" class="val">-</div><div id="vUptime" class="sub">uptime: -</div></div>
+  <div class="card"><div class="label">Physical Loss EWMA</div><div id="vLoss" class="val" style="color:var(--amber)">-</div><div class="sub">real-time max</div></div>
+  <div class="card"><div class="label">Adaptive Redundancy</div><div id="vRed" class="val" style="color:var(--blue)">-</div><div class="sub">0% when loss &lt; 2%</div></div>
+  <div class="card"><div class="label">Recovered Packets</div><div id="vRec" class="val" style="color:var(--green)">-</div><div id="vDup" class="sub">suppressed dup: -</div></div>
+  <div class="card"><div class="label">HARQ Cancelled</div><div id="vHarq" class="val" style="color:var(--purple)">-</div><div id="vCc" class="sub">CC suppressed: -</div></div>
+  <div class="card"><div class="label">Loopback UDP Self-Check</div><div id="vUdp" class="val">-</div><div id="vDrop" class="sub">oversized dropped: -</div></div>
+</div>
+<div class="charts">
+  <div class="card">
+    <div class="label">24h Physical Loss (%) vs Adaptive Redundancy (%)</div>
+    <canvas id="cLoss" width="600" height="220"></canvas>
+  </div>
+  <div class="card">
+    <div class="label">24h Recovered / HARQ Cancelled / CC Suppressed (per min)</div>
+    <canvas id="cRec" width="600" height="220"></canvas>
+  </div>
+</div>
+<script>
+const LS_KEY = "sq_fec_token";
+const API_BASE = location.pathname.replace(/\/fec\/?$/, "").replace(/\/+$/, "");
+const tokEl = document.getElementById("tok");
+tokEl.value = localStorage.getItem(LS_KEY) || "";
+function saveToken(){localStorage.setItem(LS_KEY,tokEl.value.trim());refreshAll();}
+function headers(){const t=localStorage.getItem(LS_KEY)||sessionStorage.getItem("squirrelboard.secret")||"";return t?{"Authorization":"Bearer "+t}:{};}
+async function getJson(path){
+  const url=API_BASE+path;
+  const r=await fetch(url,{headers:headers()});
+  if(!r.ok)throw new Error(path+" HTTP "+r.status);
+  return r.json();
+}
+function fmtDur(s){
+  const d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60);
+  return (d?d+"d ":"")+(h?h+"h ":"")+m+"m";
+}
+function drawLines(id,series,maxFloor,unit){
+  const cv=document.getElementById(id),ctx=cv.getContext("2d"),W=cv.width,H=cv.height;
+  ctx.clearRect(0,0,W,H);
+  const pad={l:42,r:10,t:10,b:22},pw=W-pad.l-pad.r,ph=H-pad.t-pad.b;
+  let ymax=maxFloor;
+  for(const s of series)for(const v of s.data)if(v>ymax)ymax=v;
+  ymax=unit==="%"?Math.min(100,ymax*1.1):Math.max(4,Math.ceil(ymax/4)*4);
+  ctx.strokeStyle="#30363d";ctx.lineWidth=1;ctx.fillStyle="#8b949e";ctx.font="11px sans-serif";
+  for(let i=0;i<=4;i++){
+    const y=pad.t+ph*(1-i/4),val=(ymax*i/4).toFixed(unit==="%"?1:0)+unit;
+    ctx.beginPath();ctx.moveTo(pad.l,y);ctx.lineTo(W-pad.r,y);ctx.stroke();
+    ctx.fillText(val,2,y+4);
+  }
+  const n=Math.max(1,series[0]?.data.length||0);
+  if(n<2){ctx.fillText("Waiting for history samples…",pad.l+10,pad.t+ph/2);return;}
+  for(const s of series){
+    ctx.strokeStyle=s.color;ctx.lineWidth=2;ctx.beginPath();
+    s.data.forEach((v,i)=>{
+      const x=pad.l+pw*(i/(n-1)),y=pad.t+ph*(1-v/ymax);
+      if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+    });
+    ctx.stroke();
+  }
+  let lx=pad.l;
+  for(const s of series){
+    ctx.fillStyle=s.color;ctx.fillRect(lx,H-13,10,3);
+    ctx.fillStyle="#c9d1d9";ctx.fillText(s.name,lx+14,H-8);
+    lx+=ctx.measureText(s.name).width+28;
+  }
+}
+async function refreshAll(){
+  const err=document.getElementById("errMsg");
+  try{
+    const [health,stats,hist]=await Promise.all([
+      getJson("/api/v1/health"),
+      getJson("/api/v1/fec_stats"),
+      getJson("/api/v1/fec_history")
+    ]);
+    err.textContent="";
+    const hb=document.getElementById("healthBadge");
+    hb.className="badge "+(health.udp_loopback_ok?"ok":"err");
+    document.getElementById("healthText").textContent=health.udp_loopback_ok?"healthy":"udp loopback fail";
+    document.getElementById("vConns").textContent=stats.active_fec_connections+" / "+stats.active_connections;
+    document.getElementById("vUptime").textContent="uptime: "+fmtDur(health.uptime_secs||0);
+    document.getElementById("vLoss").textContent=(stats.max_loss_ewma*100).toFixed(2)+"%";
+    document.getElementById("vRed").textContent=(stats.max_target_redundancy*100).toFixed(2)+"%";
+    document.getElementById("vRec").textContent=stats.recovered_packets;
+    document.getElementById("vDup").textContent="suppressed dup: "+stats.suppressed_duplicates;
+    document.getElementById("vHarq").textContent=stats.harq_cancelled_streams;
+    document.getElementById("vCc").textContent="CC suppressed: "+stats.suppressed_congestion_events+" · policer: "+(stats.policer_backoff_events??0);
+    document.getElementById("vUdp").textContent=health.udp_loopback_ok?"OK":"FAIL";
+    document.getElementById("vUdp").style.color=health.udp_loopback_ok?"var(--green)":"var(--red)";
+    document.getElementById("vDrop").textContent="oversized dropped: "+stats.dropped_oversized_repairs;
+    const samples=hist.samples||[];
+    drawLines("cLoss",[
+      {name:"Loss EWMA",color:"#d29922",data:samples.map(x=>+(x.max_loss_ewma*100).toFixed(2))},
+      {name:"Redundancy",color:"#58a6ff",data:samples.map(x=>+(x.max_target_redundancy*100).toFixed(2))}
+    ],5,"%");
+    drawLines("cRec",[
+      {name:"Recovered",color:"#3fb950",data:samples.map(x=>x.recovered_delta)},
+      {name:"HARQ Cancel",color:"#bc8cff",data:samples.map(x=>x.harq_cancelled_delta)},
+      {name:"CC Suppressed",color:"#58a6ff",data:samples.map(x=>x.suppressed_congestion_delta)},
+      {name:"Policer Backoff",color:"#f85149",data:samples.map(x=>x.policer_backoff_delta||0)}
+    ],2,"");
+  }catch(e){
+    err.textContent="Failed to load metrics: "+e.message+" (enter Bearer token and click Connect)";
+    document.getElementById("healthBadge").className="badge warn";
+    document.getElementById("healthText").textContent="auth needed";
+  }
+}
+refreshAll();
+setInterval(refreshAll,5000);
+</script>
+</body>
+</html>

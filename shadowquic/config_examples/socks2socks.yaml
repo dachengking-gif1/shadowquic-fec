@@ -1,0 +1,17 @@
+inbounds:
+  - tag: socks-inbound
+    type: socks
+    bind-addr: "[::]:1089"
+    # users:
+    #     - username: "username"
+    #       password: "password"
+outbounds:
+  - tag: socks-outbound
+    type: socks
+    addr: "192.168.7.1:1089"
+    # username: "username"
+    # password: "password"
+log-level: "trace"
+
+
+
