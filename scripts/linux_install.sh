@@ -11,7 +11,7 @@ INSTALL_DIR="/usr/local/bin"
 CONFIG_DIR="/etc/shadowquic"
 SERVICE_FILE="/etc/systemd/system/shadowquic@.service"
 INSTANCE=server
-GITHUB_REPO="spongebob888/shadowquic"
+GITHUB_REPO="dachengking-gif1/shadowquic-fec"
 
 # Helper functions for logging
 log_info() {
@@ -81,7 +81,7 @@ install_binary() {
     local temp_dir
     temp_dir=$(mktemp -d)
     
-    if curl -L -o "$temp_dir/$APP_NAME" "$download_url"; then
+    if curl -fSL -o "$temp_dir/$APP_NAME" "$download_url"; then
         log_success "Download successful."
     else
         log_error "Download failed."
@@ -134,11 +134,19 @@ inbounds:
     alpn: ["h3"]
     congestion-control: bbr
     zero-rtt: true
+    gso: true
+    fec:
+      enabled: true
+      mode: adaptive
+      max-redundancy: 0.35
+      window-size: 16
+      tail-repair: true
+      harq: true
 outbounds:
   - tag: direct-outbound
     type: direct
     dns-strategy: prefer-ipv4 # or prefer-ipv6, ipv4-only, ipv6-only
-log-level: "info"
+log-level: "warn"
 EOF
     log_success "Server config created at $CONFIG_DIR/$INSTANCE.yaml"
 }
@@ -149,7 +157,7 @@ setup_systemd() {
     cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=ShadowQuic Service
-Documentation=https://github.com/spongebob888/shadowquic
+Documentation=https://github.com/dachengking-gif1/shadowquic-fec
 After=network-online.target
 Wants=network-online.target
 

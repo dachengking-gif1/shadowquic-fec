@@ -58,6 +58,15 @@ fec:
     - Resisting active detection
     - Free of certificates
 
+## Building from Source
+
+```bash
+cargo build --release -p shadowquic
+./target/release/shadowquic --help
+```
+
+Prebuilt binaries for this fork are published under [GitHub Releases](https://github.com/dachengking-gif1/shadowquic-fec/releases).
+
 ## Building with Nix
 
 Build the native package with `nix build`. On Linux, build a static musl binary
@@ -93,15 +102,15 @@ Example config: [client.yaml](./shadowquic/config_examples/client.yaml)
 ### Server
 #### Installation Script (Linux)
 ```bash
-$ curl -L https://raw.githubusercontent.com/spongebob888/shadowquic/main/scripts/linux_install.sh | bash
+$ curl -L https://raw.githubusercontent.com/dachengking-gif1/shadowquic-fec/main/scripts/linux_install.sh | bash
 ```
 This script will:
-- Install `shadowquic` to `/usr/local/bin/`
-- Generate random credentials and config at `/etc/shadowquic/server.yaml`
-- Setup and start `shadowquic` systemd service
+- Install `shadowquic` to `/usr/local/bin/` (from this fork's [Releases](https://github.com/dachengking-gif1/shadowquic-fec/releases))
+- Generate random credentials and config at `/etc/shadowquic/server.yaml` (with FEC enabled by default)
+- Setup and start `shadowquic@server` systemd service
 ```bash
-$ systemctl start shadowquic.service
-$ systemctl stop shadowquic.service
+$ systemctl start shadowquic@server
+$ systemctl stop shadowquic@server
 ```
 
 #### Manual Usage
@@ -111,7 +120,7 @@ $ shadowquic -c server.yaml
 
 Example config [server.yaml](./shadowquic/config_examples/server.yaml)
 
-Configuration detail can be found in [Documentation](https://spongebob888.github.io/shadowquic/main/configuration/)
+Configuration detail can be found in [Documentation (Upstream)](https://spongebob888.github.io/shadowquic/main/configuration/)
 
 Use `inbounds` and `outbounds` lists. Every endpoint requires a nonempty `tag`,
 unique within its list. All inbounds run concurrently and route through the
@@ -179,7 +188,7 @@ for context fields and destination rewriting.
 - mihomo
 
 ## Other Servers
-- [docker](https://github.com/spongebob888/shadowquic/pkgs/container/shadowquic): example [compose file](./shadowquic/config_examples/compose.yaml)
+- [docker (Upstream)](https://github.com/spongebob888/shadowquic/pkgs/container/shadowquic): example [compose file](./shadowquic/config_examples/compose.yaml)
 - [QuicProxy](https://github.com/RealBikiniBottom/QuicProxy): GUI and core
 - mihomo
 ## Protocol
