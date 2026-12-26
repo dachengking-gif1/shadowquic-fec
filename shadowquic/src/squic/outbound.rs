@@ -428,12 +428,35 @@ pub async fn send_h3_preface<C: QuicConnection>(sq_conn: &SQConn<C>) -> SResult<
 
 /// Negotiate 1-RTT GF(256) FEC + HARQ over an encrypted bistream so handshake
 /// Transport Parameters stay identical to Chrome 155.
-pub async fn negotiate_fec<C: QuicConnection>(sq_conn: &SQConn<C>) -> SResult<bool> {
+///
+/// Returns the negotiated FEC protocol version (`0` = declined, `1` = baseline v1,
+/// `2` = interleaved burst FEC + bidirectional `FEC_TELEMETRY`).
+pub async fn negotiate_fec<C: QuicConnection>(sq_conn: &SQConn<C>) -> SResult<u8> {
     let (mut send, mut recv, _id) = sq_conn.open_bi().await?;
-    let req = SQReq::SQExtension(SQExtOpcode::Conn(ExtOpcodeConn::EnableFec(1)));
+    let req = SQReq::SQExtension(SQExtOpcode::Conn(ExtOpcodeConn::EnableFec(
+        crate::msgs::squic::FEC_PROTO_V2,
+    )));
     req.encode(&mut send).await?;
     let resp = Result::<u8, SQExtError>::decode(&mut recv).await?;
-    Ok(matches!(resp, Ok(1)))
+    match resp {
+        Ok(ver) if ver >= crate::msgs::squic::FEC_PROTO_V1 => {
+            Ok(ver.min(crate::msgs::squic::FEC_PROTO_V2))
+        }
+        Err(SQExtError::NotAvailable) => {
+            // Backward-compatible fallback for v0.4.9-fec.1 servers supporting only version 1.
+            let (mut send_v1, mut recv_v1, _id) = sq_conn.open_bi().await?;
+            let req_v1 = SQReq::SQExtension(SQExtOpcode::Conn(ExtOpcodeConn::EnableFec(
+                crate::msgs::squic::FEC_PROTO_V1,
+            )));
+            req_v1.encode(&mut send_v1).await?;
+            let resp_v1 = Result::<u8, SQExtError>::decode(&mut recv_v1).await?;
+            match resp_v1 {
+                Ok(crate::msgs::squic::FEC_PROTO_V1) => Ok(crate::msgs::squic::FEC_PROTO_V1),
+                _ => Ok(0),
+            }
+        }
+        _ => Ok(0),
+    }
 }
 
 pub async fn add_user<C: QuicConnection>(

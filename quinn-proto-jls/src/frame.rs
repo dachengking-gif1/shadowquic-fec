@@ -137,6 +137,7 @@ frame_types! {
     FEC_SRC = 0x3ec0,
     FEC_REPAIR = 0x3ec1,
     FEC_FEEDBACK = 0x3ec2,
+    FEC_TELEMETRY = 0x3ec3,
     // DATAGRAM
 }
 
@@ -171,6 +172,7 @@ pub(crate) enum Frame {
     FecSrc(u64),
     FecRepair(FecRepair),
     FecFeedback(FecFeedback),
+    FecTelemetry(FecTelemetry),
 }
 
 impl Frame {
@@ -215,13 +217,18 @@ impl Frame {
             FecSrc(_) => FrameType::FEC_SRC,
             FecRepair(_) => FrameType::FEC_REPAIR,
             FecFeedback(_) => FrameType::FEC_FEEDBACK,
+            FecTelemetry(_) => FrameType::FEC_TELEMETRY,
         }
     }
 
     pub(crate) fn is_ack_eliciting(&self) -> bool {
         !matches!(
             *self,
-            Self::Ack(_) | Self::Padding | Self::Close(_) | Self::FecFeedback(_)
+            Self::Ack(_)
+                | Self::Padding
+                | Self::Close(_)
+                | Self::FecFeedback(_)
+                | Self::FecTelemetry(_)
         )
     }
 }
@@ -741,6 +748,10 @@ impl Iter {
                 recovered_mask: self.bytes.get::<u32>()?,
                 missing_mask: self.bytes.get::<u32>()?,
             }),
+            FrameType::FEC_TELEMETRY => Frame::FecTelemetry(FecTelemetry {
+                recovered_packets: self.bytes.get_var()?,
+                suppressed_duplicates: self.bytes.get_var()?,
+            }),
             _ => {
                 if let Some(s) = ty.stream() {
                     Frame::Stream(Stream {
@@ -1032,6 +1043,24 @@ impl FecFeedback {
     }
 }
 
+/// Compact bidirectional peer FEC telemetry frame (non-ack-eliciting, v2 only).
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct FecTelemetry {
+    pub(crate) recovered_packets: u64,
+    pub(crate) suppressed_duplicates: u64,
+}
+
+impl FecTelemetry {
+    /// Conservative upper bound on encoded frame size.
+    pub(crate) const SIZE_BOUND: usize = 4 + 8 + 8;
+
+    pub(crate) fn encode<W: BufMut>(&self, buf: &mut W) {
+        buf.write(FrameType::FEC_TELEMETRY);
+        buf.write_var(self.recovered_packets);
+        buf.write_var(self.suppressed_duplicates);
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -1199,6 +1228,18 @@ mod test {
         let decoded = frames(buf);
         assert_eq!(decoded.len(), 1);
         assert_matches!(&decoded[0], Frame::FecFeedback(f) if f == &fb);
+        assert!(!decoded[0].is_ack_eliciting());
+
+        let tel = FecTelemetry {
+            recovered_packets: 12345,
+            suppressed_duplicates: 678,
+        };
+        let mut buf = Vec::new();
+        tel.encode(&mut buf);
+        assert!(buf.len() <= FecTelemetry::SIZE_BOUND);
+        let decoded = frames(buf);
+        assert_eq!(decoded.len(), 1);
+        assert_matches!(&decoded[0], Frame::FecTelemetry(t) if t == &tel);
         assert!(!decoded[0].is_ack_eliciting());
     }
 

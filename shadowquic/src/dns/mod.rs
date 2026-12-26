@@ -40,6 +40,58 @@ pub(crate) async fn resolve_destination(
     address.ok_or_else(|| SError::DomainResolveFailed(dst.to_string()))
 }
 
+/// Resolve all candidate socket addresses for an endpoint, interleaving IPv4 and IPv6
+/// so dual-stack deployments explore both families first.
+pub(crate) async fn resolve_all_destinations(
+    resolver: &dyn DnsService,
+    dst: &crate::msgs::socks5::SocksAddr,
+) -> Result<Vec<std::net::SocketAddr>, crate::error::SError> {
+    use crate::{error::SError, msgs::socks5::AddrOrDomain};
+    use std::net::{IpAddr, SocketAddr};
+    let ips = match &dst.addr {
+        AddrOrDomain::V4(ip) => vec![IpAddr::from(*ip)],
+        AddrOrDomain::V6(ip) => vec![IpAddr::from(*ip)],
+        AddrOrDomain::Domain(domain) => {
+            resolver
+                .resolve(
+                    std::str::from_utf8(&domain.contents)
+                        .map_err(|_| SError::DomainResolveFailed(dst.to_string()))?,
+                )
+                .await?
+        }
+    };
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for ip in ips {
+        let sa = SocketAddr::new(ip, dst.port);
+        if sa.is_ipv4() {
+            if !v4.contains(&sa) {
+                v4.push(sa);
+            }
+        } else if !v6.contains(&sa) {
+            v6.push(sa);
+        }
+    }
+    let mut out = Vec::with_capacity(v4.len() + v6.len());
+    let mut i4 = v4.into_iter();
+    let mut i6 = v6.into_iter();
+    loop {
+        match (i4.next(), i6.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                out.push(b);
+            }
+            (Some(a), None) => out.push(a),
+            (None, Some(b)) => out.push(b),
+            (None, None) => break,
+        }
+    }
+    if out.is_empty() {
+        return Err(SError::DomainResolveFailed(dst.to_string()));
+    }
+    Ok(out)
+}
+
 pub(crate) fn apply_dns_strategy<It>(mut ip_list: It, strategy: &DnsStrategy) -> Option<SocketAddr>
 where
     It: Iterator<Item = SocketAddr>,

@@ -11,7 +11,7 @@
 | 模块目录 | 职责定位 | 关键改造点 |
 | --- | --- | --- |
 | `rustls-jls/` | TLS 1.3 与 JLS（伪随机数鉴权 + SNI 伪装转发）密码学栈 | 后量子混合密钥交换 `X25519MLKEM768`、Chrome 155 TLS 扩展拟态（ML-DSA 签名算法、`trust_anchors 0xca34`、GREASE ECH / ALPS / Brotli / 扩展乱序）、双代滑动窗口 `ClientHello.random` 防重放过滤器、`Tls13ClientSessionValue` 持久化序列化（`to_persist_bytes` / `from_persist_bytes`） |
-| `quinn-proto-jls/` | QUIC 协议状态机与报文封装引擎 | Chrome `Initial` 报文特征（`1250` 字节对齐、起始包号 `1`、`QuicChaosProtector` 帧切片乱序）、服务端紧凑粘连回包（取消 `Server Initial` 零填充并与 `Handshake` 同包粘连）、早期流长度随机抖动、1-RTT GF(256) Cauchy 滑动窗口 FEC（`0x3ec0`/`0x3ec1`/`0x3ec2`）、HARQ 反馈与 BBR 误降速抑制、交付率限速器退让（Policer Backoff）、填充后延迟 `FEC_SRC` 编码与 `MIN_PACKET_SPACE` 小包 GSO 保护 |
+| `quinn-proto-jls/` | QUIC 协议状态机与报文封装引擎 | Chrome `Initial` 报文特征（`1250` 字节对齐、起始包号 `1`、`QuicChaosProtector` 帧切片乱序）、服务端紧凑粘连回包（取消 `Server Initial` 零填充并与 `Handshake` 同包粘连）、早期流长度随机抖动、1-RTT GF(256) Cauchy 滑动窗口 FEC（`0x3ec0`/`0x3ec1`/`0x3ec2`）+ 突发交织编码（FEC v2 `seed` 高位标志）+ `FEC_TELEMETRY`（`0x3ec3`）双向统计同步、HARQ 反馈与 BBR 误降速抑制、交付率限速器退让（Policer Backoff）、填充后延迟 `FEC_SRC` 编码与 `MIN_PACKET_SPACE` 小包 GSO 保护 |
 | `shadowquic/` | 代理协议编解码、连接池调度与入站/出站实现 | `H3SettingsPreface` 控制帧拟态、`EnableFec`（`0x02`）能力协商、`upstream_mimic` 证书链 Brotli 长度 / SCID / 传输参数校准、AES-256-GCM 持久化 0-RTT `session-cache` + 5s 握手超时兜底、按需建连与 30 秒空闲自动断开归零、平滑五元组轮换与优雅排空、512 深度 UDP 突发队列、REST `/api/v1/fec_stats` / `/api/v1/fec_history` / `/api/v1/health` 与 `/fec` 仪表盘 |
 
 ---
@@ -51,7 +51,7 @@ ShadowQUIC 运行在已完成 JLS 鉴权的 QUIC 连接之上，连接内不再�
 - **`OPCODE = 0x01`（连接级扩展 `ExtOpcodeConn`）**
   - `0x00`（`GetConnStats`）：查询对端 QUIC 丢包数、发包数、RTT 与当前路径 MTU。
   - `0x01`（`H3SettingsPreface`，**本次魔改新增**）：连接建立初期在首条双向流上交换仿真 HTTP/3 `SETTINGS` 与 QPACK 控制流序言帧（客户端发送 `23` 字节 Chrome 特征 `SETTINGS`，服务端回复 `20` 字节标准 H3 `SETTINGS`），使连接刚建立时的早期 1-RTT 帧长度和收发时序贴合真实浏览器打开网页时的 HTTP/3 控制流行为。
-  - `0x02`（`EnableFec(u8)`，**本次魔改新增**）：协商 1-RTT GF(256) FEC + HARQ 能力（载荷为协议版本号，当前为 `1`）。若对端未开启 `fec.enabled: true` 或为原版 ShadowQUIC 节点，会自动优雅降级关闭 FEC，保持完全向后兼容。
+  - `0x02`（`EnableFec(u8)`，**本次魔改新增**）：协商 1-RTT GF(256) FEC + HARQ 能力（载荷为协议版本号：`2` 支持突发交织修包与双向 `FEC_TELEMETRY`，`1` 为基础版兼容）。客户端优先发送 `2`，若对端返回 `NotAvailable` 则自动回退至 `1`；若对端未开启 `fec.enabled: true` 或为原版 ShadowQUIC 节点，会自动优雅降级关闭 FEC。
 - **`OPCODE = 0x02`（用户管理扩展 `ExtOpcodeUser`）**：支持在线增删用户与流量统计（仅 `admin` 前缀认证用户可调用）。
 
 ---

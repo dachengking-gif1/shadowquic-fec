@@ -1,5 +1,7 @@
 use async_trait::async_trait;
 use std::{
+    collections::HashMap,
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
@@ -14,6 +16,11 @@ use super::session_cache::PersistentClientSessionStore;
 use tracing::{debug, info, warn};
 
 const ZERO_RTT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MULTI_ADDR_CONNECT_TIMEOUT: Duration = Duration::from_millis(3500);
+const MULTI_ADDR_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const SINGLE_ADDR_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const ADDR_COOLDOWN_BASE_SECS: u64 = 30;
+const ADDR_COOLDOWN_MAX_SECS: u64 = 300;
 
 use crate::{
     Outbound,
@@ -30,11 +37,76 @@ use crate::squic::{SQConn, handle_udp_packet_recv};
 
 pub type ShadowQuicConn = SQConn<<EndClient as QuicClient>::C>;
 
+#[derive(Default, Clone, Debug)]
+struct AddrHealth {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+    last_success: Option<Instant>,
+}
+
+impl AddrHealth {
+    #[cfg(test)]
+    fn is_cooling(&self, now: Instant) -> bool {
+        self.cooldown_until.is_some_and(|until| now < until)
+    }
+
+    fn record_failure(&mut self, now: Instant) -> Duration {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let shift = self.consecutive_failures.saturating_sub(1).min(10);
+        let secs = ADDR_COOLDOWN_BASE_SECS
+            .saturating_mul(1u64 << shift)
+            .min(ADDR_COOLDOWN_MAX_SECS);
+        let cooldown = Duration::from_secs(secs);
+        self.cooldown_until = Some(now + cooldown);
+        cooldown
+    }
+
+    fn record_success(&mut self, now: Instant) {
+        self.consecutive_failures = 0;
+        self.cooldown_until = None;
+        self.last_success = Some(now);
+    }
+}
+
+fn score_slot_metrics(rtt_ms: f32, loss: f32, active_streams: usize) -> f32 {
+    let rtt = if rtt_ms > 0.0 { rtt_ms } else { 100.0 };
+    rtt * (1.0 + loss.clamp(0.0, 0.9) * 12.0) + (active_streams as f32) * 4.0
+}
+
+fn order_candidates_with_health(
+    candidates: &[SocketAddr],
+    health: &HashMap<SocketAddr, AddrHealth>,
+    slot_idx: usize,
+    now: Instant,
+) -> Vec<SocketAddr> {
+    let mut healthy = Vec::new();
+    let mut cooling: Vec<(Instant, SocketAddr)> = Vec::new();
+    for &addr in candidates {
+        if let Some(h) = health.get(&addr)
+            && let Some(until) = h.cooldown_until
+            && now < until
+        {
+            cooling.push((until, addr));
+            continue;
+        }
+        healthy.push(addr);
+    }
+    cooling.sort_by_key(|(until, _)| *until);
+    if !healthy.is_empty() {
+        let shift = slot_idx % healthy.len();
+        healthy.rotate_left(shift);
+    }
+    healthy.extend(cooling.into_iter().map(|(_, addr)| addr));
+    healthy
+}
+
 struct PooledSlot {
     conn: ShadowQuicConn,
     endpoint: Arc<EndClient>,
     active_streams: Arc<AtomicUsize>,
     rotate_at: Option<Instant>,
+    #[allow(dead_code)]
+    remote_addr: SocketAddr,
 }
 
 struct ActiveStreamGuard(Arc<AtomicUsize>);
@@ -71,6 +143,7 @@ pub struct ShadowQuicClient {
     pub quic_conn: Arc<Mutex<Option<ShadowQuicConn>>>,
     pool_slots: Vec<Arc<Mutex<Option<PooledSlot>>>>,
     pool_cursor: AtomicUsize,
+    addr_health: Arc<std::sync::Mutex<HashMap<SocketAddr, AddrHealth>>>,
     cached_rtt_us: Arc<AtomicU64>,
     cached_loss_ppm: Arc<AtomicU32>,
     session_store: Option<Arc<PersistentClientSessionStore>>,
@@ -134,6 +207,7 @@ impl ShadowQuicClient {
             quic_conn: Arc::new(Mutex::new(None)),
             pool_slots: (0..pool_size).map(|_| Arc::new(Mutex::new(None))).collect(),
             pool_cursor: AtomicUsize::new(0),
+            addr_health: Arc::new(std::sync::Mutex::new(HashMap::new())),
             cached_rtt_us,
             cached_loss_ppm,
             session_store,
@@ -161,13 +235,88 @@ impl ShadowQuicClient {
         .await
     }
 
-    async fn init_slot_endpoint(&self, fec_tx_gate: Arc<AtomicBool>) -> Result<EndClient, SError> {
+    fn record_addr_failure(&self, addr: SocketAddr) {
+        let now = Instant::now();
+        let (failures, cooldown) = {
+            let mut map = self.addr_health.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(addr).or_default();
+            let cd = entry.record_failure(now);
+            (entry.consecutive_failures, cd)
+        };
+        warn!(
+            %addr,
+            failures,
+            cooldown_secs = cooldown.as_secs(),
+            "server address marked unhealthy; entering cooldown"
+        );
+    }
+
+    fn record_addr_success(&self, addr: SocketAddr) {
+        let now = Instant::now();
+        let mut map = self.addr_health.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(addr).or_default().record_success(now);
+    }
+
+    fn is_addr_known_good(&self, addr: SocketAddr) -> bool {
+        let map = self.addr_health.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&addr).is_some_and(|h| h.last_success.is_some())
+    }
+
+    async fn resolve_candidate_addrs(&self) -> Result<Vec<SocketAddr>, SError> {
+        let mut out = Vec::new();
+        let mut first_err = None;
+        let mut raw_addrs = Vec::with_capacity(1 + self.config.extra_addrs.len());
+        raw_addrs.push(&self.config.addr);
+        for extra in &self.config.extra_addrs {
+            raw_addrs.push(extra);
+        }
+        for raw in raw_addrs {
+            let parsed = match raw.parse() {
+                Ok(p) => p,
+                Err(e) => {
+                    debug!(addr = %raw, %e, "failed to parse candidate server address");
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
+            };
+            match crate::dns::resolve_all_destinations(&*self.addr_resolver, &parsed).await {
+                Ok(addrs) => {
+                    for sa in addrs {
+                        if !out.contains(&sa) {
+                            out.push(sa);
+                        }
+                    }
+                }
+                Err(e) => {
+                    debug!(addr = %raw, %e, "failed to resolve candidate server address");
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            return Err(
+                first_err.unwrap_or_else(|| SError::DomainResolveFailed(self.config.addr.clone()))
+            );
+        }
+        Ok(out)
+    }
+
+    async fn init_slot_endpoint(
+        &self,
+        fec_tx_gate: Arc<AtomicBool>,
+        fec_v2_gate: Arc<AtomicBool>,
+    ) -> Result<EndClient, SError> {
         let initial_loss_rate = self.cached_loss_ppm.load(Relaxed) as f32 / 1_000_000.0;
         let mut slot_cfg = self.client_cfg.clone();
         slot_cfg.transport_config(Arc::new(gen_client_transport_config(
             &self.config,
             self.cached_rtt_us.clone(),
             fec_tx_gate,
+            fec_v2_gate,
             initial_loss_rate,
         )));
         EndClient::new_with_client_cfg(&self.config, slot_cfg, self.socket_factory.clone()).await
@@ -175,236 +324,437 @@ impl ShadowQuicClient {
 
     async fn connect_fresh_slot(
         &self,
+        slot_idx: usize,
         slot_mutex: &Arc<Mutex<Option<PooledSlot>>>,
-    ) -> Result<(ShadowQuicConn, Arc<EndClient>), SError> {
-        let addr =
-            crate::dns::resolve_destination(&*self.addr_resolver, &self.config.addr.parse()?, None)
-                .await?;
-        // Each QUIC connection gets its own FEC TX gate so a failed negotiation on one
-        // rotated slot never disables FEC on another healthy slot.
-        let fec_tx_gate = Arc::new(AtomicBool::new(false));
-        let endpoint = Arc::new(self.init_slot_endpoint(fec_tx_gate.clone()).await?);
-        let dial_started = Instant::now();
-        let conn = endpoint.connect(addr, &self.config.server_name).await?;
+    ) -> Result<(ShadowQuicConn, Arc<EndClient>, SocketAddr), SError> {
+        let candidates = self.resolve_candidate_addrs().await?;
+        let multi = candidates.len() > 1;
+        let ordered = {
+            let health = self.addr_health.lock().unwrap_or_else(|e| e.into_inner());
+            order_candidates_with_health(&candidates, &health, slot_idx, Instant::now())
+        };
+        let connect_timeout = if multi {
+            MULTI_ADDR_CONNECT_TIMEOUT
+        } else {
+            SINGLE_ADDR_CONNECT_TIMEOUT
+        };
+        let handshake_timeout = if multi {
+            MULTI_ADDR_HANDSHAKE_TIMEOUT
+        } else {
+            ZERO_RTT_HANDSHAKE_TIMEOUT
+        };
 
-        let conn = SQConn::new(
-            conn,
-            SetOnce::new_with(Some(Ok(self.config.username.clone()))),
-        );
-        if self.config.zero_rtt {
-            conn.zero_rtt_confirmed.store(false, Relaxed);
-            let confirm_conn = conn.clone();
-            let rtt_target = self
+        let mut last_err: Option<SError> = None;
+        for (attempt_idx, addr) in ordered.iter().copied().enumerate() {
+            let has_more = attempt_idx + 1 < ordered.len();
+            // Each QUIC connection gets its own FEC TX/v2 gates so a failed negotiation on one
+            // rotated slot never disables FEC on another healthy slot.
+            let fec_tx_gate = Arc::new(AtomicBool::new(false));
+            let fec_v2_gate = Arc::new(AtomicBool::new(false));
+            let endpoint = match self
+                .init_slot_endpoint(fec_tx_gate.clone(), fec_v2_gate.clone())
+                .await
+            {
+                Ok(ep) => Arc::new(ep),
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            let dial_started = Instant::now();
+            let was_known_good = self.is_addr_known_good(addr);
+            let conn = match tokio::time::timeout(
+                connect_timeout,
+                endpoint.connect(addr, &self.config.server_name),
+            )
+            .await
+            {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    endpoint.close_endpoint();
+                    self.record_addr_failure(addr);
+                    last_err = Some(e.into());
+                    continue;
+                }
+                Err(e) => {
+                    endpoint.close_endpoint();
+                    self.record_addr_failure(addr);
+                    last_err = Some(std::io::Error::from(e).into());
+                    continue;
+                }
+            };
+
+            let conn = SQConn::new(
+                conn,
+                SetOnce::new_with(Some(Ok(self.config.username.clone()))),
+            );
+            let mut confirmed_sync = false;
+            if self.config.zero_rtt {
+                conn.zero_rtt_confirmed.store(false, Relaxed);
+                // When racing multiple addresses and this address has never succeeded yet,
+                // verify 0-RTT completion before returning so a blackholed IPv6 path fails
+                // over transparently inside the same request.
+                if multi && !was_known_good && has_more {
+                    match tokio::time::timeout(handshake_timeout, conn.conn.wait_0rtt_accepted())
+                        .await
+                    {
+                        Ok(Ok(())) => {
+                            conn.zero_rtt_confirmed.store(true, Relaxed);
+                            confirmed_sync = true;
+                            self.record_addr_success(addr);
+                            if conn.zero_rtt_rejected.load(Relaxed)
+                                && let Some(store) = &self.session_store
+                            {
+                                store.evict_tickets_before(&self.config.server_name, dial_started);
+                            }
+                            if self.config.chrome_parrot {
+                                record_chrome_rtt(&self.cached_rtt_us, conn.conn.rtt());
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            if let Some(store) = &self.session_store {
+                                store.evict_tickets_before(&self.config.server_name, dial_started);
+                            }
+                            conn.conn.close(0u32.into(), b"0rtt handshake failed");
+                            endpoint.close_endpoint();
+                            self.record_addr_failure(addr);
+                            last_err = Some(e.into());
+                            continue;
+                        }
+                        Err(e) => {
+                            warn!(
+                                %addr,
+                                "0-RTT probe did not complete within {:?}; failing over to next candidate address",
+                                handshake_timeout
+                            );
+                            if let Some(store) = &self.session_store {
+                                store.evict_tickets_before(&self.config.server_name, dial_started);
+                            }
+                            conn.conn.close(0u32.into(), b"0rtt handshake timeout");
+                            endpoint.close_endpoint();
+                            self.record_addr_failure(addr);
+                            last_err = Some(std::io::Error::from(e).into());
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                self.record_addr_success(addr);
+                if self.config.chrome_parrot {
+                    record_chrome_rtt(&self.cached_rtt_us, conn.conn.rtt());
+                }
+            }
+
+            if self.config.zero_rtt && !confirmed_sync {
+                let confirm_conn = conn.clone();
+                let rtt_target = self
+                    .config
+                    .chrome_parrot
+                    .then(|| self.cached_rtt_us.clone());
+                let store_for_confirm = self.session_store.clone();
+                let server_name_for_confirm = self.config.server_name.clone();
+                let health_map = self.addr_health.clone();
+                tokio::spawn(
+                    async move {
+                        match tokio::time::timeout(
+                            handshake_timeout,
+                            confirm_conn.conn.wait_0rtt_accepted(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                confirm_conn.zero_rtt_confirmed.store(true, Relaxed);
+                                {
+                                    let mut map =
+                                        health_map.lock().unwrap_or_else(|e| e.into_inner());
+                                    map.entry(addr).or_default().record_success(Instant::now());
+                                }
+                                if confirm_conn.zero_rtt_rejected.load(Relaxed)
+                                    && let Some(store) = store_for_confirm
+                                {
+                                    store.evict_tickets_before(
+                                        &server_name_for_confirm,
+                                        dial_started,
+                                    );
+                                }
+                                if let Some(target) = rtt_target {
+                                    record_chrome_rtt(&target, confirm_conn.conn.rtt());
+                                }
+                            }
+                            Ok(Err(_)) => {
+                                let cooldown = {
+                                    let mut map =
+                                        health_map.lock().unwrap_or_else(|e| e.into_inner());
+                                    map.entry(addr).or_default().record_failure(Instant::now())
+                                };
+                                warn!(
+                                    %addr,
+                                    cooldown_secs = cooldown.as_secs(),
+                                    "0-RTT handshake failed; cooling down address"
+                                );
+                                if let Some(store) = store_for_confirm {
+                                    store.evict_tickets_before(
+                                        &server_name_for_confirm,
+                                        dial_started,
+                                    );
+                                }
+                            }
+                            Err(_) => {
+                                let cooldown = {
+                                    let mut map =
+                                        health_map.lock().unwrap_or_else(|e| e.into_inner());
+                                    map.entry(addr).or_default().record_failure(Instant::now())
+                                };
+                                warn!(
+                                    %addr,
+                                    cooldown_secs = cooldown.as_secs(),
+                                    "0-RTT handshake did not complete within {:?}; closing connection and evicting stale session tickets",
+                                    handshake_timeout
+                                );
+                                if let Some(store) = store_for_confirm {
+                                    store.evict_tickets_before(
+                                        &server_name_for_confirm,
+                                        dial_started,
+                                    );
+                                }
+                                confirm_conn
+                                    .conn
+                                    .close(0u32.into(), b"0rtt handshake timeout");
+                            }
+                        }
+                    }
+                    .in_current_span(),
+                );
+            }
+            let conn_clone = conn.clone();
+            let endpoint_reaper = endpoint.clone();
+            let slot_reaper = Arc::downgrade(slot_mutex);
+            let cached_conn_reaper = Arc::downgrade(&self.quic_conn);
+            let reaper_rtt_target = self
                 .config
                 .chrome_parrot
                 .then(|| self.cached_rtt_us.clone());
-            let store_for_confirm = self.session_store.clone();
-            let server_name_for_confirm = self.config.server_name.clone();
+            let reaper_loss_target = self
+                .config
+                .fec
+                .enabled
+                .then(|| self.cached_loss_ppm.clone());
+            let reaper_store = self.session_store.clone();
+            let reaper_rtt_src = self.cached_rtt_us.clone();
+            let reaper_loss_src = self.cached_loss_ppm.clone();
+            let peer_id = conn.peer_id();
             tokio::spawn(
                 async move {
-                    match tokio::time::timeout(
-                        ZERO_RTT_HANDSHAKE_TIMEOUT,
-                        confirm_conn.conn.wait_0rtt_accepted(),
-                    )
-                    .await
+                    if let Err(x) = handle_udp_packet_recv(conn_clone.clone()).await {
+                        debug!("quic connection recv loop ended: {}", x);
+                    }
+                    let final_stats = conn_clone.conn.stats();
+                    if let Some(target) = reaper_rtt_target
+                        && final_stats.path.sent_packets > 0
                     {
-                        Ok(Ok(())) => {
-                            confirm_conn.zero_rtt_confirmed.store(true, Relaxed);
-                            if confirm_conn.zero_rtt_rejected.load(Relaxed)
-                                && let Some(store) = store_for_confirm
-                            {
-                                store.evict_tickets_before(&server_name_for_confirm, dial_started);
-                            }
-                            if let Some(target) = rtt_target {
-                                record_chrome_rtt(&target, confirm_conn.conn.rtt());
-                            }
+                        record_chrome_rtt(&target, conn_clone.conn.rtt());
+                    }
+                    if let Some(target) = reaper_loss_target {
+                        record_fec_loss(&target, &final_stats);
+                    }
+                    if let Some(store) = reaper_store {
+                        store.save_warm_state(
+                            reaper_rtt_src.load(Relaxed),
+                            reaper_loss_src.load(Relaxed),
+                        );
+                    }
+                    // Release the per-slot local UDP socket as soon as the connection idles out or closes.
+                    endpoint_reaper.close_endpoint();
+                    drop(endpoint_reaper);
+                    if let Some(slot_mutex) = slot_reaper.upgrade() {
+                        let mut guard = slot_mutex.lock().await;
+                        if guard.as_ref().is_some_and(|s| s.conn.peer_id() == peer_id) {
+                            guard.take();
                         }
-                        Ok(Err(_)) => {
-                            if let Some(store) = store_for_confirm {
-                                store.evict_tickets_before(&server_name_for_confirm, dial_started);
-                            }
-                        }
-                        Err(_) => {
-                            warn!(
-                                "0-RTT handshake did not complete within {:?}; closing connection and evicting stale session tickets",
-                                ZERO_RTT_HANDSHAKE_TIMEOUT
-                            );
-                            if let Some(store) = store_for_confirm {
-                                store.evict_tickets_before(&server_name_for_confirm, dial_started);
-                            }
-                            confirm_conn
-                                .conn
-                                .close(0u32.into(), b"0rtt handshake timeout");
+                    }
+                    if let Some(cached) = cached_conn_reaper.upgrade() {
+                        let mut guard = cached.lock().await;
+                        if guard.as_ref().is_some_and(|c| c.peer_id() == peer_id) {
+                            guard.take();
                         }
                     }
                 }
                 .in_current_span(),
             );
-        } else if self.config.chrome_parrot {
-            record_chrome_rtt(&self.cached_rtt_us, conn.conn.rtt());
-        }
-        let conn_clone = conn.clone();
-        let endpoint_reaper = endpoint.clone();
-        let slot_reaper = Arc::downgrade(slot_mutex);
-        let cached_conn_reaper = Arc::downgrade(&self.quic_conn);
-        let reaper_rtt_target = self
-            .config
-            .chrome_parrot
-            .then(|| self.cached_rtt_us.clone());
-        let reaper_loss_target = self
-            .config
-            .fec
-            .enabled
-            .then(|| self.cached_loss_ppm.clone());
-        let reaper_store = self.session_store.clone();
-        let reaper_rtt_src = self.cached_rtt_us.clone();
-        let reaper_loss_src = self.cached_loss_ppm.clone();
-        let peer_id = conn.peer_id();
-        tokio::spawn(
-            async move {
-                if let Err(x) = handle_udp_packet_recv(conn_clone.clone()).await {
-                    debug!("quic connection recv loop ended: {}", x);
-                }
-                let final_stats = conn_clone.conn.stats();
-                if let Some(target) = reaper_rtt_target
-                    && final_stats.path.sent_packets > 0
-                {
-                    record_chrome_rtt(&target, conn_clone.conn.rtt());
-                }
-                if let Some(target) = reaper_loss_target {
-                    record_fec_loss(&target, &final_stats);
-                }
-                if let Some(store) = reaper_store {
-                    store.save_warm_state(
-                        reaper_rtt_src.load(Relaxed),
-                        reaper_loss_src.load(Relaxed),
-                    );
-                }
-                // Release the per-slot local UDP socket as soon as the connection idles out or closes.
-                endpoint_reaper.close_endpoint();
-                drop(endpoint_reaper);
-                if let Some(slot_mutex) = slot_reaper.upgrade() {
-                    let mut guard = slot_mutex.lock().await;
-                    if guard.as_ref().is_some_and(|s| s.conn.peer_id() == peer_id) {
-                        guard.take();
+            if self.config.chrome_parrot {
+                let preface_conn = conn.clone();
+                let endpoint_guard = endpoint.clone();
+                let store_for_preface = self.session_store.clone();
+                let server_name_for_preface = self.config.server_name.clone();
+                tokio::spawn(
+                    async move {
+                        let _keep = endpoint_guard;
+                        if let Err(err) = outbound::send_h3_preface(&preface_conn).await
+                            && outbound::is_zero_rtt_rejected(&err)
+                        {
+                            preface_conn.zero_rtt_rejected.store(true, Relaxed);
+                            if let Some(store) = store_for_preface {
+                                store.evict_tickets_before(&server_name_for_preface, dial_started);
+                            }
+                            if preface_conn.conn.wait_0rtt_accepted().await.is_ok() {
+                                preface_conn.zero_rtt_confirmed.store(true, Relaxed);
+                                let _ = outbound::send_h3_preface(&preface_conn).await;
+                            }
+                        }
                     }
-                }
-                if let Some(cached) = cached_conn_reaper.upgrade() {
-                    let mut guard = cached.lock().await;
-                    if guard.as_ref().is_some_and(|c| c.peer_id() == peer_id) {
-                        guard.take();
-                    }
-                }
+                    .in_current_span(),
+                );
             }
-            .in_current_span(),
-        );
-        if self.config.chrome_parrot {
-            let preface_conn = conn.clone();
-            let endpoint_guard = endpoint.clone();
-            let store_for_preface = self.session_store.clone();
-            let server_name_for_preface = self.config.server_name.clone();
-            tokio::spawn(
-                async move {
-                    let _keep = endpoint_guard;
-                    if let Err(err) = outbound::send_h3_preface(&preface_conn).await
-                        && outbound::is_zero_rtt_rejected(&err)
-                    {
-                        preface_conn.zero_rtt_rejected.store(true, Relaxed);
-                        if let Some(store) = store_for_preface {
-                            store.evict_tickets_before(&server_name_for_preface, dial_started);
-                        }
-                        if preface_conn.conn.wait_0rtt_accepted().await.is_ok() {
-                            preface_conn.zero_rtt_confirmed.store(true, Relaxed);
-                            let _ = outbound::send_h3_preface(&preface_conn).await;
+            if self.config.fec.enabled {
+                let fec_conn = conn.clone();
+                let fec_gate = fec_tx_gate;
+                let fec_v2 = fec_v2_gate;
+                let endpoint_guard = endpoint.clone();
+                let store_for_fec = self.session_store.clone();
+                let server_name_for_fec = self.config.server_name.clone();
+                tokio::spawn(
+                    async move {
+                        let _keep = endpoint_guard;
+                        let res = match outbound::negotiate_fec(&fec_conn).await {
+                            Err(err) if outbound::is_zero_rtt_rejected(&err) => {
+                                fec_conn.zero_rtt_rejected.store(true, Relaxed);
+                                if let Some(store) = store_for_fec {
+                                    store.evict_tickets_before(
+                                        &server_name_for_fec,
+                                        dial_started,
+                                    );
+                                }
+                                if fec_conn.conn.wait_0rtt_accepted().await.is_ok() {
+                                    fec_conn.zero_rtt_confirmed.store(true, Relaxed);
+                                    outbound::negotiate_fec(&fec_conn).await
+                                } else {
+                                    Ok(0)
+                                }
+                            }
+                            other => other,
+                        };
+                        match res {
+                            Ok(ver) if ver >= crate::msgs::squic::FEC_PROTO_V2 => {
+                                fec_v2.store(true, Relaxed);
+                                fec_gate.store(true, Relaxed);
+                                debug!(
+                                    version = ver,
+                                    "1-RTT GF(256) FEC v2 enabled (interleaved burst + telemetry sync)"
+                                );
+                            }
+                            Ok(crate::msgs::squic::FEC_PROTO_V1) => {
+                                fec_v2.store(false, Relaxed);
+                                fec_gate.store(true, Relaxed);
+                                debug!("1-RTT GF(256) FEC v1 enabled (legacy server compatibility)");
+                            }
+                            Ok(_) => {
+                                fec_v2.store(false, Relaxed);
+                                fec_gate.store(false, Relaxed);
+                                debug!("server declined 1-RTT FEC; keeping FEC disabled");
+                            }
+                            Err(err) => {
+                                fec_v2.store(false, Relaxed);
+                                fec_gate.store(false, Relaxed);
+                                debug!(%err, "1-RTT FEC negotiation failed; keeping FEC disabled");
+                            }
                         }
                     }
-                }
-                .in_current_span(),
-            );
+                    .in_current_span(),
+                );
+            }
+            return Ok((conn, endpoint, addr));
         }
-        if self.config.fec.enabled {
-            let fec_conn = conn.clone();
-            let fec_gate = fec_tx_gate;
-            let endpoint_guard = endpoint.clone();
-            let store_for_fec = self.session_store.clone();
-            let server_name_for_fec = self.config.server_name.clone();
-            tokio::spawn(
-                async move {
-                    let _keep = endpoint_guard;
-                    let res = match outbound::negotiate_fec(&fec_conn).await {
-                        Err(err) if outbound::is_zero_rtt_rejected(&err) => {
-                            fec_conn.zero_rtt_rejected.store(true, Relaxed);
-                            if let Some(store) = store_for_fec {
-                                store.evict_tickets_before(&server_name_for_fec, dial_started);
-                            }
-                            if fec_conn.conn.wait_0rtt_accepted().await.is_ok() {
-                                fec_conn.zero_rtt_confirmed.store(true, Relaxed);
-                                outbound::negotiate_fec(&fec_conn).await
-                            } else {
-                                Ok(false)
-                            }
-                        }
-                        other => other,
-                    };
-                    match res {
-                        Ok(true) => {
-                            fec_gate.store(true, Relaxed);
-                            debug!("1-RTT GF(256) FEC enabled after server negotiation");
-                        }
-                        Ok(false) => {
-                            fec_gate.store(false, Relaxed);
-                            debug!("server declined 1-RTT FEC; keeping FEC disabled");
-                        }
-                        Err(err) => {
-                            fec_gate.store(false, Relaxed);
-                            debug!(%err, "1-RTT FEC negotiation failed; keeping FEC disabled");
-                        }
-                    }
-                }
-                .in_current_span(),
-            );
-        }
-        Ok((conn, endpoint))
+
+        Err(last_err.unwrap_or_else(|| SError::DomainResolveFailed(self.config.addr.clone())))
     }
 
     pub async fn get_conn(&self) -> Result<ShadowQuicConn, SError> {
-        let addr =
-            crate::dns::resolve_destination(&*self.addr_resolver, &self.config.addr.parse()?, None)
-                .await?;
-        let owned_endpoint = if self.config.chrome_parrot {
-            // Chrome Parrot uses a 0-length local CID, so multiple concurrent
-            // connections to the same peer must bind distinct local UDP ports.
-            Some(self.init_endpoint().await?)
-        } else {
-            None
+        let candidates = self.resolve_candidate_addrs().await?;
+        let multi = candidates.len() > 1;
+        let ordered = {
+            let health = self.addr_health.lock().unwrap_or_else(|e| e.into_inner());
+            order_candidates_with_health(&candidates, &health, 0, Instant::now())
         };
-        let conn = if let Some(ref endpoint) = owned_endpoint {
-            endpoint.connect(addr, &self.config.server_name).await?
+        let connect_timeout = if multi {
+            MULTI_ADDR_CONNECT_TIMEOUT
         } else {
-            self.quic_end
-                .get_or_try_init(|| self.init_endpoint())
-                .await?
-                .connect(addr, &self.config.server_name)
-                .await?
+            SINGLE_ADDR_CONNECT_TIMEOUT
         };
+        let mut last_err: Option<SError> = None;
+        for addr in ordered {
+            let owned_endpoint = if self.config.chrome_parrot {
+                // Chrome Parrot uses a 0-length local CID, so multiple concurrent
+                // connections to the same peer must bind distinct local UDP ports.
+                Some(self.init_endpoint().await?)
+            } else {
+                None
+            };
+            let conn = if let Some(ref endpoint) = owned_endpoint {
+                match tokio::time::timeout(
+                    connect_timeout,
+                    endpoint.connect(addr, &self.config.server_name),
+                )
+                .await
+                {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => {
+                        endpoint.close_endpoint();
+                        self.record_addr_failure(addr);
+                        last_err = Some(e.into());
+                        continue;
+                    }
+                    Err(e) => {
+                        endpoint.close_endpoint();
+                        self.record_addr_failure(addr);
+                        last_err = Some(std::io::Error::from(e).into());
+                        continue;
+                    }
+                }
+            } else {
+                let end = self
+                    .quic_end
+                    .get_or_try_init(|| self.init_endpoint())
+                    .await?;
+                match tokio::time::timeout(
+                    connect_timeout,
+                    end.connect(addr, &self.config.server_name),
+                )
+                .await
+                {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => {
+                        self.record_addr_failure(addr);
+                        last_err = Some(e.into());
+                        continue;
+                    }
+                    Err(e) => {
+                        self.record_addr_failure(addr);
+                        last_err = Some(std::io::Error::from(e).into());
+                        continue;
+                    }
+                }
+            };
+            self.record_addr_success(addr);
 
-        let conn = SQConn::new(
-            conn,
-            SetOnce::new_with(Some(Ok(self.config.username.clone()))),
-        );
-        let conn_clone = conn.clone();
-        tokio::spawn(
-            async move {
-                if let Err(x) = handle_udp_packet_recv(conn_clone).await {
-                    debug!("quic connection recv loop ended: {}", x);
+            let conn = SQConn::new(
+                conn,
+                SetOnce::new_with(Some(Ok(self.config.username.clone()))),
+            );
+            let conn_clone = conn.clone();
+            tokio::spawn(
+                async move {
+                    if let Err(x) = handle_udp_packet_recv(conn_clone).await {
+                        debug!("quic connection recv loop ended: {}", x);
+                    }
+                    if let Some(ep) = owned_endpoint {
+                        ep.close_endpoint();
+                    }
                 }
-                if let Some(ep) = owned_endpoint {
-                    ep.close_endpoint();
-                }
-            }
-            .in_current_span(),
-        );
-        Ok(conn)
+                .in_current_span(),
+            );
+            return Ok(conn);
+        }
+        Err(last_err.unwrap_or_else(|| SError::DomainResolveFailed(self.config.addr.clone())))
     }
 
     fn next_rotation_deadline(&self) -> Option<Instant> {
@@ -422,12 +772,66 @@ impl ShadowQuicClient {
         Some(Instant::now() + Duration::from_millis(millis.max(1000)))
     }
 
+    fn pick_preferred_slot_idx(&self, rr_idx: usize, now: Instant) -> usize {
+        if self.pool_slots.len() <= 1 {
+            return 0;
+        }
+        let mut ready_scores: Vec<(usize, f32)> = Vec::with_capacity(self.pool_slots.len());
+        for (i, slot_mutex) in self.pool_slots.iter().enumerate() {
+            let Ok(guard) = slot_mutex.try_lock() else {
+                return rr_idx;
+            };
+            let Some(slot) = guard.as_ref() else {
+                return rr_idx;
+            };
+            if slot.conn.close_reason().is_some()
+                || slot.rotate_at.is_some_and(|deadline| now >= deadline)
+            {
+                return rr_idx;
+            }
+            let stats = slot.conn.conn.stats();
+            let confirmed =
+                slot.conn.zero_rtt_confirmed.load(Relaxed) || stats.path.sent_packets > 0;
+            if !confirmed {
+                return rr_idx;
+            }
+            let rtt_ms = stats.path.rtt.as_secs_f32() * 1000.0;
+            let loss = if stats.fec.loss_ewma > 0.0 {
+                stats.fec.loss_ewma
+            } else if stats.path.sent_packets >= 20 {
+                stats.path.lost_packets as f32 / stats.path.sent_packets as f32
+            } else {
+                0.0
+            };
+            let score = score_slot_metrics(rtt_ms, loss, slot.active_streams.load(Relaxed));
+            ready_scores.push((i, score));
+        }
+        if ready_scores.len() < self.pool_slots.len() {
+            return rr_idx;
+        }
+        let rr_score = ready_scores
+            .iter()
+            .find(|(i, _)| *i == rr_idx)
+            .map(|(_, s)| *s)
+            .unwrap_or(f32::MAX);
+        let (best_idx, best_score) = ready_scores
+            .into_iter()
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((rr_idx, rr_score));
+        if rr_score > best_score * 1.5 {
+            best_idx
+        } else {
+            rr_idx
+        }
+    }
+
     async fn prepare_conn(&self) -> Result<(ShadowQuicConn, ActiveStreamGuard), SError> {
-        let idx = self.pool_cursor.fetch_add(1, Relaxed) % self.pool_slots.len();
+        let now = Instant::now();
+        let rr_idx = self.pool_cursor.fetch_add(1, Relaxed) % self.pool_slots.len();
+        let idx = self.pick_preferred_slot_idx(rr_idx, now);
         let slot_mutex = &self.pool_slots[idx];
         let mut slot_guard = slot_mutex.lock().await;
 
-        let now = Instant::now();
         let needs_refresh = match &*slot_guard {
             None => true,
             Some(slot) => {
@@ -462,7 +866,7 @@ impl ShadowQuicClient {
                     );
                 }
             }
-            let (conn, endpoint) = self.connect_fresh_slot(slot_mutex).await?;
+            let (conn, endpoint, remote_addr) = self.connect_fresh_slot(idx, slot_mutex).await?;
             let rotate_at = self.next_rotation_deadline();
             let active_streams = Arc::new(AtomicUsize::new(0));
             let guard = ActiveStreamGuard::acquire(&active_streams);
@@ -471,6 +875,7 @@ impl ShadowQuicClient {
                 endpoint,
                 active_streams,
                 rotate_at,
+                remote_addr,
             }) {
                 spawn_drain_retired_slot(old_slot);
             }
@@ -638,5 +1043,64 @@ mod tests {
         assert!(g1.load(Relaxed));
         assert!(!g2.load(Relaxed));
         assert!(!Arc::ptr_eq(&g1, &g2));
+    }
+
+    #[test]
+    fn score_slot_metrics_prefers_low_loss_and_balances_healthy_slots() {
+        let good = score_slot_metrics(180.0, 0.01, 2);
+        let lossy = score_slot_metrics(180.0, 0.25, 0);
+        assert!(lossy > good * 1.5, "good={good} lossy={lossy}");
+
+        let peer_a = score_slot_metrics(180.0, 0.02, 2);
+        let peer_b = score_slot_metrics(190.0, 0.02, 0);
+        assert!(peer_a <= peer_b * 1.5 && peer_b <= peer_a * 1.5);
+    }
+
+    #[test]
+    fn addr_health_cooldown_skips_blackholed_addr_and_recovers_after_expiry() {
+        let a4: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let a6: SocketAddr = "[::1]:443".parse().unwrap();
+        let candidates = vec![a4, a6];
+        let mut health = HashMap::new();
+        let t0 = Instant::now();
+
+        // Both healthy: slot 0 prefers a4, slot 1 rotates to a6.
+        assert_eq!(
+            order_candidates_with_health(&candidates, &health, 0, t0),
+            vec![a4, a6]
+        );
+        assert_eq!(
+            order_candidates_with_health(&candidates, &health, 1, t0),
+            vec![a6, a4]
+        );
+
+        // Mark a6 failed -> enters 30s cooldown, even slot 1 routes to a4 first.
+        let cd1 = health.entry(a6).or_default().record_failure(t0);
+        assert_eq!(cd1, Duration::from_secs(30));
+        assert_eq!(
+            order_candidates_with_health(&candidates, &health, 1, t0),
+            vec![a4, a6]
+        );
+        assert!(health[&a6].is_cooling(t0 + Duration::from_secs(10)));
+
+        // Exponential backoff on second failure -> 60s cooldown.
+        let cd2 = health
+            .entry(a6)
+            .or_default()
+            .record_failure(t0 + Duration::from_secs(31));
+        assert_eq!(cd2, Duration::from_secs(60));
+
+        // After cooldown expires, a6 is healthy again.
+        let after = t0 + Duration::from_secs(92);
+        assert!(!health[&a6].is_cooling(after));
+        assert_eq!(
+            order_candidates_with_health(&candidates, &health, 1, after),
+            vec![a6, a4]
+        );
+
+        // Success clears failure history immediately.
+        health.entry(a6).or_default().record_success(after);
+        assert_eq!(health[&a6].consecutive_failures, 0);
+        assert!(health[&a6].last_success.is_some());
     }
 }

@@ -7,6 +7,7 @@ outbounds:
     type: shadowquic
     half-close-timeout: 60000 # TCP inactivity after either source reaches EOF, in ms; default 60000, 0 disables
     addr: "127.0.0.1:1443"
+    # extra-addrs: ["[::1]:1443"] # Optional dual-stack / backup endpoints for health-based failover & routing
     username: "admin"
     password: "hello"
     server-name: "cloudflare.com" # must be the same as jls_upstream in server

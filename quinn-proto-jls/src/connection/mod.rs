@@ -972,9 +972,12 @@ impl Connection {
 
             // Keep information about the packet around until it gets finalized
             let sent_fec_repair = sent.fec_repair;
+            let sent_fec_ctrl_only = (sent.fec_feedback || sent.fec_telemetry)
+                && sent.fec_source_id.is_none()
+                && sent.stream_frames.is_empty();
             sent_frames = Some(sent);
-            if sent_fec_repair {
-                // Keep standalone FEC_REPAIR out of subsequent FEC_SRC GSO batches.
+            if sent_fec_repair || sent_fec_ctrl_only {
+                // Keep standalone FEC_REPAIR or FEC control packets out of FEC_SRC GSO batches.
                 break;
             }
 
@@ -3078,6 +3081,7 @@ impl Connection {
                         | Frame::FecSrc(_)
                         | Frame::FecRepair(_)
                         | Frame::FecFeedback(_)
+                        | Frame::FecTelemetry(_)
                 )
             {
                 return Err(TransportError::PROTOCOL_VIOLATION(
@@ -3325,8 +3329,9 @@ impl Connection {
                         ));
                     }
                     self.fec.on_peer_fec_seen();
-                    let (already_delivered, recovered) =
-                        self.fec.on_source_received(source_id, frames.remaining_bytes());
+                    let (already_delivered, recovered) = self
+                        .fec
+                        .on_source_received(source_id, frames.remaining_bytes());
                     recovered_fec_payloads.extend(recovered.into_iter().map(|(_, b)| b));
                     if already_delivered {
                         break;
@@ -3339,8 +3344,12 @@ impl Connection {
                         ));
                     }
                     self.fec.on_peer_fec_seen();
-                    recovered_fec_payloads
-                        .extend(self.fec.on_repair_received(repair).into_iter().map(|(_, b)| b));
+                    recovered_fec_payloads.extend(
+                        self.fec
+                            .on_repair_received(repair)
+                            .into_iter()
+                            .map(|(_, b)| b),
+                    );
                 }
                 Frame::FecFeedback(fb) => {
                     if !self.fec.rx_enabled() {
@@ -3367,6 +3376,14 @@ impl Connection {
                             self.fec.record_harq_cancelled_streams(cancelled_streams);
                         }
                     }
+                }
+                Frame::FecTelemetry(t) => {
+                    if !self.fec.rx_enabled() {
+                        return Err(TransportError::FRAME_ENCODING_ERROR(
+                            "unexpected FEC_TELEMETRY frame",
+                        ));
+                    }
+                    self.fec.on_telemetry_received(t);
                 }
             }
         }
@@ -3447,8 +3464,8 @@ impl Connection {
 
         let mut prev = mem::replace(&mut self.path, new_path);
         self.datagrams().drop_oversized();
-        let new_frame_space = usize::from(self.path.current_mtu())
-            .saturating_sub(self.predict_1rtt_overhead(None));
+        let new_frame_space =
+            usize::from(self.path.current_mtu()).saturating_sub(self.predict_1rtt_overhead(None));
         self.fec.on_path_migrated(new_frame_space);
         self.events.push_back(Event::PathUpdated);
 
@@ -3557,6 +3574,20 @@ impl Connection {
             fb.encode(buf);
             sent.fec_feedback = true;
             self.stats.frame_tx.fec_feedback += 1;
+        }
+
+        // FEC_TELEMETRY (non-ack-eliciting bidirectional stats sync, piggybacked only)
+        if space_id == SpaceId::Data
+            && !is_0rtt
+            && !is_gso_continuation
+            && self
+                .fec
+                .can_send_telemetry(now, max_size.saturating_sub(buf.len()))
+            && let Some(t) = self.fec.take_telemetry(now)
+        {
+            t.encode(buf);
+            sent.fec_telemetry = true;
+            self.stats.frame_tx.fec_telemetry += 1;
         }
 
         // PING
@@ -4004,7 +4035,8 @@ impl Connection {
                     continue;
                 }
                 let max_len_varint = if frame.data.len() < 64 { 1 } else { 2 };
-                let hdr_len = 1 + VarInt::size(VarInt::from_u64(frame.offset).unwrap()) + max_len_varint;
+                let hdr_len =
+                    1 + VarInt::size(VarInt::from_u64(frame.offset).unwrap()) + max_len_varint;
                 let budget_cap = if fragments.is_empty() {
                     avail
                 } else {
@@ -4438,7 +4470,11 @@ impl Connection {
             match frame {
                 Frame::Padding => continue,
                 Frame::Stream(frame) => {
-                    if self.streams.received(frame, orig_payload_len)?.should_transmit() {
+                    if self
+                        .streams
+                        .received(frame, orig_payload_len)?
+                        .should_transmit()
+                    {
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
                 }
@@ -4893,6 +4929,7 @@ struct SentFrames {
     fec_source_id: Option<u64>,
     fec_src_deferred: Option<(u64, usize, bool, bool)>,
     fec_feedback: bool,
+    fec_telemetry: bool,
     fec_repair: bool,
 }
 
@@ -4902,6 +4939,7 @@ impl SentFrames {
         self.largest_acked.is_some()
             && !self.non_retransmits
             && !self.fec_feedback
+            && !self.fec_telemetry
             && !self.fec_repair
             && self.stream_frames.is_empty()
             && self.retransmits.is_empty(streams)

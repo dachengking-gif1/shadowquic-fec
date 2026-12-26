@@ -39,6 +39,10 @@ pub struct FecConfig {
     /// When `None` (server side), TX remains passive until the peer sends a valid
     /// FEC frame on the connection.
     pub tx_gate: Option<Arc<AtomicBool>>,
+    /// Optional client-side capability gate flipped to `true` only after 1-RTT
+    /// `EnableFec(2)` negotiation confirms the server supports interleaved burst
+    /// repairs and `FEC_TELEMETRY` frames.
+    pub tx_v2_gate: Option<Arc<AtomicBool>>,
 }
 
 impl Default for FecConfig {
@@ -53,6 +57,7 @@ impl Default for FecConfig {
             harq: true,
             initial_loss_rate: 0.0,
             tx_gate: None,
+            tx_v2_gate: None,
         }
     }
 }
@@ -70,6 +75,7 @@ impl FecConfig {
             harq: self.harq,
             initial_loss_rate: self.initial_loss_rate.clamp(0.0, 0.50),
             tx_gate: self.tx_gate.clone(),
+            tx_v2_gate: self.tx_v2_gate.clone(),
         }
     }
 }

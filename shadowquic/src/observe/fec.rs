@@ -32,6 +32,13 @@ pub struct FecStatsSnapshot {
     pub dropped_oversized_repairs: u64,
     pub suppressed_congestion_events: u64,
     pub policer_backoff_events: u64,
+    pub peer_recovered_packets: u64,
+    pub peer_suppressed_duplicates: u64,
+    pub burst_interleave_repairs: u64,
+    pub burst_events: u64,
+    pub total_bbr_bandwidth_bps: u64,
+    pub max_bbr_bandwidth_bps: u64,
+    pub min_rtt_ms: f32,
 }
 
 /// One 60-second time-series point exposed by `GET /api/v1/fec_history`.
@@ -48,6 +55,9 @@ pub struct FecHistorySample {
     pub harq_cancelled_delta: u64,
     pub suppressed_congestion_delta: u64,
     pub policer_backoff_delta: u64,
+    pub peer_recovered_delta: u64,
+    pub burst_interleave_delta: u64,
+    pub total_bbr_bandwidth_bps: u64,
 }
 
 #[cfg(feature = "shadowquic-quinn")]
@@ -74,6 +84,10 @@ mod inner {
         dropped_oversized_repairs: u64,
         suppressed_congestion_events: u64,
         policer_backoff_events: u64,
+        peer_recovered_packets: u64,
+        peer_suppressed_duplicates: u64,
+        burst_interleave_repairs: u64,
+        burst_events: u64,
     }
 
     impl ClosedFecTotals {
@@ -90,6 +104,10 @@ mod inner {
             self.dropped_oversized_repairs += s.fec.dropped_oversized_repairs;
             self.suppressed_congestion_events += s.fec.suppressed_congestion_events;
             self.policer_backoff_events += s.fec.policer_backoff_events;
+            self.peer_recovered_packets += s.fec.peer_recovered_packets;
+            self.peer_suppressed_duplicates += s.fec.peer_suppressed_duplicates;
+            self.burst_interleave_repairs += s.fec.burst_interleave_repairs;
+            self.burst_events += s.fec.burst_events;
         }
     }
 
@@ -121,7 +139,15 @@ mod inner {
                 dropped_oversized_repairs: self.closed.dropped_oversized_repairs,
                 suppressed_congestion_events: self.closed.suppressed_congestion_events,
                 policer_backoff_events: self.closed.policer_backoff_events,
+                peer_recovered_packets: self.closed.peer_recovered_packets,
+                peer_suppressed_duplicates: self.closed.peer_suppressed_duplicates,
+                burst_interleave_repairs: self.closed.burst_interleave_repairs,
+                burst_events: self.closed.burst_events,
+                total_bbr_bandwidth_bps: 0,
+                max_bbr_bandwidth_bps: 0,
+                min_rtt_ms: 0.0,
             };
+            let mut min_rtt = f32::INFINITY;
             for conn in self.active.values() {
                 let s = conn.stats();
                 if s.fec.tx_active || s.frame_rx.fec_src > 0 {
@@ -132,6 +158,17 @@ mod inner {
                 }
                 if s.fec.target_redundancy > out.max_target_redundancy {
                     out.max_target_redundancy = s.fec.target_redundancy;
+                }
+                let bw = s.path.bandwidth_estimate.unwrap_or(0);
+                out.total_bbr_bandwidth_bps = out.total_bbr_bandwidth_bps.saturating_add(bw);
+                if bw > out.max_bbr_bandwidth_bps {
+                    out.max_bbr_bandwidth_bps = bw;
+                }
+                if !s.path.rtt.is_zero() {
+                    let rtt_ms = s.path.rtt.as_secs_f32() * 1000.0;
+                    if rtt_ms < min_rtt {
+                        min_rtt = rtt_ms;
+                    }
                 }
                 out.fec_src_tx += s.frame_tx.fec_src;
                 out.fec_repair_tx += s.frame_tx.fec_repair;
@@ -145,6 +182,13 @@ mod inner {
                 out.dropped_oversized_repairs += s.fec.dropped_oversized_repairs;
                 out.suppressed_congestion_events += s.fec.suppressed_congestion_events;
                 out.policer_backoff_events += s.fec.policer_backoff_events;
+                out.peer_recovered_packets += s.fec.peer_recovered_packets;
+                out.peer_suppressed_duplicates += s.fec.peer_suppressed_duplicates;
+                out.burst_interleave_repairs += s.fec.burst_interleave_repairs;
+                out.burst_events += s.fec.burst_events;
+            }
+            if min_rtt.is_finite() {
+                out.min_rtt_ms = min_rtt;
             }
             out
         }
@@ -211,6 +255,13 @@ mod inner {
                 policer_backoff_delta: cur
                     .policer_backoff_events
                     .saturating_sub(prev.policer_backoff_events),
+                peer_recovered_delta: cur
+                    .peer_recovered_packets
+                    .saturating_sub(prev.peer_recovered_packets),
+                burst_interleave_delta: cur
+                    .burst_interleave_repairs
+                    .saturating_sub(prev.burst_interleave_repairs),
+                total_bbr_bandwidth_bps: cur.total_bbr_bandwidth_bps,
             }
         } else {
             FecHistorySample {
@@ -219,6 +270,7 @@ mod inner {
                 active_fec_connections: cur.active_fec_connections,
                 max_loss_ewma: cur.max_loss_ewma,
                 max_target_redundancy: cur.max_target_redundancy,
+                total_bbr_bandwidth_bps: cur.total_bbr_bandwidth_bps,
                 ..FecHistorySample::default()
             }
         };

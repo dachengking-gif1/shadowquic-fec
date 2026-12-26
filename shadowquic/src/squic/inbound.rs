@@ -220,8 +220,12 @@ impl<C: QuicConnection> SQServerConn<C> {
                     server_settings.encode(&mut send).await?;
                 }
                 ExtOpcodeConn::EnableFec(version) => {
-                    let resp: Result<u8, SQExtError> = if self.fec_enabled && version == 1 {
-                        Ok(1)
+                    let resp: Result<u8, SQExtError> = if !self.fec_enabled {
+                        Err(SQExtError::NotAvailable)
+                    } else if version >= crate::msgs::squic::FEC_PROTO_V2 {
+                        Ok(crate::msgs::squic::FEC_PROTO_V2)
+                    } else if version == crate::msgs::squic::FEC_PROTO_V1 {
+                        Ok(crate::msgs::squic::FEC_PROTO_V1)
                     } else {
                         Err(SQExtError::NotAvailable)
                     };

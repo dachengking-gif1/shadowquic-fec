@@ -19,6 +19,11 @@ pub const SQ_REQ_ASSOCIATE_OVER_STREAM: u8 = 0x4;
 pub const SQ_REQ_AUTHENTICATE: u8 = 0x5;
 pub const SQ_REQ_EXTENSION: u8 = 0xFF;
 
+/// Baseline 1-RTT GF(256) FEC + HARQ protocol version.
+pub const FEC_PROTO_V1: u8 = 1;
+/// Extended 1-RTT FEC protocol version adding interleaved burst repairs and `FEC_TELEMETRY`.
+pub const FEC_PROTO_V2: u8 = 2;
+
 #[derive(PartialEq)]
 #[repr(u8)]
 #[derive(SEncode, SDecode)]
@@ -60,7 +65,7 @@ pub enum ExtOpcodeConn {
     GetConnStats = 0x0,
     /// Simulated HTTP/3 SETTINGS control preface exchange
     H3SettingsPreface(Vec<u8>) = 0x1,
-    /// Negotiate 1-RTT GF(256) FEC + HARQ capability (payload is protocol version, currently 1)
+    /// Negotiate 1-RTT GF(256) FEC + HARQ capability (payload is protocol version: 1 or 2)
     EnableFec(u8) = 0x2,
 }
 #[derive(PartialEq, SEncode, SDecode, Clone)]

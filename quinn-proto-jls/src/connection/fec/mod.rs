@@ -13,7 +13,7 @@ use bytes::Bytes;
 use crate::{
     Duration, Instant,
     config::{FecConfig, FecMode},
-    frame::{FecFeedback, FecRepair},
+    frame::{FecFeedback, FecRepair, FecTelemetry},
 };
 
 pub(super) mod gf256;
@@ -67,6 +67,35 @@ const POLICER_LOSS_JUMP_MIN: f32 = 0.03;
 /// Maximum incremental HARQ repair frames emitted in response to one feedback frame.
 const MAX_HARQ_REPAIRS_PER_FEEDBACK: usize = 2;
 
+/// Upper seed bit signaling stride-2 even/odd interleaved repair coding (FEC v2).
+const SEED_INTERLEAVE_FLAG: u16 = 0x0100;
+
+/// Consecutive physical losses (or contiguous `missing_mask` bits) that trigger burst mode.
+const BURST_TRIGGER_CONSECUTIVE: u8 = 3;
+
+/// Number of physical ACKs before burst-loss interleaved mode decays back to normal mode.
+const BURST_HOLD_PACKETS: u16 = 64;
+
+/// Minimum interval between piggybacked `FEC_TELEMETRY` updates after the initial announcement.
+const TELEMETRY_MIN_INTERVAL: Duration = Duration::from_secs(2);
+
+fn max_contiguous_ones(mut mask: u32) -> u8 {
+    let mut best = 0u8;
+    let mut cur = 0u8;
+    while mask != 0 {
+        if (mask & 1) != 0 {
+            cur += 1;
+            if cur > best {
+                best = cur;
+            }
+        } else {
+            cur = 0;
+        }
+        mask >>= 1;
+    }
+    best
+}
+
 #[derive(Clone, Debug)]
 struct SourceSymbol {
     id: u64,
@@ -88,7 +117,9 @@ fn unwrap_source(encoded: &[u8]) -> Option<Bytes> {
     if LEN_PREFIX + raw_len > encoded.len() {
         return None;
     }
-    Some(Bytes::copy_from_slice(&encoded[LEN_PREFIX..LEN_PREFIX + raw_len]))
+    Some(Bytes::copy_from_slice(
+        &encoded[LEN_PREFIX..LEN_PREFIX + raw_len],
+    ))
 }
 
 /// Adaptive physical-loss controller with RTT-inflation congestion brake and
@@ -111,6 +142,9 @@ pub(super) struct FecController {
     policer_scale: f32,
     policer_hold_epochs: u8,
     policer_backoff_events: u64,
+    consecutive_losses: u8,
+    burst_hold_packets: u16,
+    burst_events: u64,
 }
 
 impl FecController {
@@ -132,6 +166,9 @@ impl FecController {
             policer_scale: 1.0,
             policer_hold_epochs: 0,
             policer_backoff_events: 0,
+            consecutive_losses: 0,
+            burst_hold_packets: 0,
+            burst_events: 0,
         }
     }
 
@@ -143,6 +180,8 @@ impl FecController {
         min_rtt: Duration,
     ) {
         self.loss_ewma *= 0.96;
+        self.consecutive_losses = 0;
+        self.burst_hold_packets = self.burst_hold_packets.saturating_sub(1);
         self.update_rtt(smoothed_rtt, min_rtt);
         if self.epoch_start.is_none() {
             self.epoch_start = Some(now);
@@ -160,6 +199,10 @@ impl FecController {
         min_rtt: Duration,
     ) {
         self.loss_ewma = self.loss_ewma * 0.96 + 0.04;
+        self.consecutive_losses = self.consecutive_losses.saturating_add(1);
+        if self.consecutive_losses >= BURST_TRIGGER_CONSECUTIVE {
+            self.trigger_burst();
+        }
         self.update_rtt(smoothed_rtt, min_rtt);
         if self.epoch_start.is_none() {
             self.epoch_start = Some(now);
@@ -167,6 +210,21 @@ impl FecController {
         self.epoch_lost_bytes = self.epoch_lost_bytes.saturating_add(bytes);
         self.epoch_packets = self.epoch_packets.saturating_add(1);
         self.maybe_evaluate_epoch(now);
+    }
+
+    pub(super) fn trigger_burst(&mut self) {
+        if self.burst_hold_packets == 0 {
+            self.burst_events = self.burst_events.saturating_add(1);
+        }
+        self.burst_hold_packets = BURST_HOLD_PACKETS;
+    }
+
+    pub(super) fn is_burst_mode(&self) -> bool {
+        self.burst_hold_packets > 0
+    }
+
+    pub(super) fn burst_events(&self) -> u64 {
+        self.burst_events
     }
 
     fn maybe_evaluate_epoch(&mut self, now: Instant) {
@@ -213,9 +271,7 @@ impl FecController {
             } else if self.policer_hold_epochs > 0 {
                 self.policer_hold_epochs -= 1;
             } else if self.policer_scale < 1.0 {
-                let step = if epoch_loss < 0.03
-                    || (rate_pushed && (delta_d / delta_s) >= 0.55)
-                {
+                let step = if epoch_loss < 0.03 || (rate_pushed && (delta_d / delta_s) >= 0.55) {
                     0.25
                 } else {
                     0.125
@@ -274,6 +330,8 @@ impl FecController {
         self.prev_loss_rate = 0.0;
         self.policer_scale = 1.0;
         self.policer_hold_epochs = 0;
+        self.consecutive_losses = 0;
+        self.burst_hold_packets = 0;
     }
 
     pub(super) fn target_redundancy(&self) -> f32 {
@@ -319,12 +377,14 @@ impl FecController {
 /// Sliding-window GF(256) Cauchy encoder.
 #[derive(Debug)]
 pub(super) struct FecEncoder {
-    window_size: usize,
+    base_window_size: usize,
     tail_repair: bool,
     harq: bool,
     window: VecDeque<SourceSymbol>,
     next_source_id: u64,
     repair_seed: u16,
+    interleave_lane: u64,
+    burst_interleave_repairs: u64,
     pending_repairs: VecDeque<FecRepair>,
     debt: f32,
     unprotected_tail_count: u8,
@@ -338,12 +398,14 @@ pub(super) struct FecEncoder {
 impl FecEncoder {
     pub(super) fn new(cfg: &FecConfig) -> Self {
         Self {
-            window_size: cfg.window_size.clamp(2, MAX_WINDOW_LEN) as usize,
+            base_window_size: cfg.window_size.clamp(2, MAX_WINDOW_LEN) as usize,
             tail_repair: cfg.tail_repair,
             harq: cfg.harq,
             window: VecDeque::new(),
             next_source_id: 0,
             repair_seed: 0,
+            interleave_lane: 0,
+            burst_interleave_repairs: 0,
             pending_repairs: VecDeque::new(),
             debt: 0.0,
             unprotected_tail_count: 0,
@@ -388,6 +450,7 @@ impl FecEncoder {
         raw: &[u8],
         redundancy: f32,
         is_interactive: bool,
+        use_interleave: bool,
     ) {
         if raw.len() > u16::MAX as usize {
             return;
@@ -400,7 +463,12 @@ impl FecEncoder {
             id,
             encoded: wrap_source(raw),
         });
-        while self.window.len() > self.window_size {
+        let active_window = if use_interleave {
+            MAX_WINDOW_LEN as usize
+        } else {
+            self.base_window_size
+        };
+        while self.window.len() > active_window {
             self.window.pop_front();
         }
         self.unprotected_tail_count = self.unprotected_tail_count.saturating_add(1);
@@ -412,11 +480,68 @@ impl FecEncoder {
         };
         while self.debt >= 1.0 && self.pending_repairs.len() < MAX_PENDING_REPAIRS {
             self.debt -= 1.0;
-            if let Some(repair) = self.build_repair_over_tail(span) {
+            let repair = if use_interleave && !is_interactive && self.window.len() >= 6 {
+                let lane = self.interleave_lane;
+                self.interleave_lane ^= 1;
+                self.build_interleaved_repair_for_lane(lane)
+                    .or_else(|| self.build_repair_over_tail(span))
+            } else {
+                self.build_repair_over_tail(span)
+            };
+            if let Some(repair) = repair {
                 self.pending_repairs.push_back(repair);
                 self.unprotected_tail_count = 0;
             }
         }
+    }
+
+    fn build_interleaved_repair_for_lane(&mut self, lane: u64) -> Option<FecRepair> {
+        let parity = lane & 1;
+        let mut indices: Vec<usize> = self
+            .window
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| ((s.id & 1) == parity).then_some(i))
+            .collect();
+        if indices.len() < 2 {
+            return None;
+        }
+        let last_id = self.window.get(*indices.last()?)?.id;
+        while indices.len() > 2 {
+            let first_id = self.window.get(indices[0])?.id;
+            let span = (last_id.saturating_sub(first_id) / 2).saturating_add(1);
+            if span <= MAX_WINDOW_LEN as u64 {
+                break;
+            }
+            indices.remove(0);
+        }
+        let base_id = self.window.get(indices[0])?.id;
+        let window_len = ((last_id.saturating_sub(base_id) / 2).saturating_add(1)) as u8;
+        if window_len == 0 || window_len > MAX_WINDOW_LEN {
+            return None;
+        }
+        let max_len = indices
+            .iter()
+            .filter_map(|&i| self.window.get(i).map(|s| s.encoded.len()))
+            .max()?;
+        let seed = (self.repair_seed & 0x7f) | SEED_INTERLEAVE_FLAG;
+        self.repair_seed = self.repair_seed.wrapping_add(1) & 0x7f;
+
+        let mut acc = vec![0u8; max_len];
+        for &i in &indices {
+            if let Some(sym) = self.window.get(i) {
+                let c = gf256::coeff(seed, sym.id);
+                gf256::mul_add_slice(&mut acc, &sym.encoded, c);
+            }
+        }
+        self.burst_interleave_repairs = self.burst_interleave_repairs.saturating_add(1);
+
+        Some(FecRepair {
+            base_id,
+            window_len,
+            seed,
+            data: Bytes::from(acc),
+        })
     }
 
     pub(super) fn maybe_enqueue_tail_repair(
@@ -502,18 +627,20 @@ impl FecEncoder {
 
     /// Process peer HARQ feedback.
     ///
-    /// Retires acknowledged source symbols, returns newly confirmed recovered IDs
-    /// for stream retransmission cancellation, and enqueues incremental repair symbols
-    /// for missing symbols still present in the TX window.
-    pub(super) fn on_feedback(&mut self, fb: FecFeedback) -> Vec<u64> {
-        while self
-            .window
-            .front()
-            .is_some_and(|s| s.id < fb.cumulative_id)
-        {
+    /// Retires acknowledged source symbols, returns `(recovered_ids, burst_detected)`
+    /// for stream retransmission cancellation and burst-loss detection, and enqueues
+    /// incremental repair symbols for missing symbols still present in the TX window.
+    pub(super) fn on_feedback(
+        &mut self,
+        fb: FecFeedback,
+        v2_active: bool,
+        use_interleave: bool,
+    ) -> (Vec<u64>, bool) {
+        while self.window.front().is_some_and(|s| s.id < fb.cumulative_id) {
             self.window.pop_front();
         }
-        self.acked_or_recovered.retain(|&id| id + 64 >= fb.cumulative_id);
+        self.acked_or_recovered
+            .retain(|&id| id + 64 >= fb.cumulative_id);
 
         let mut recovered = Vec::new();
         for bit in 0..32u32 {
@@ -525,6 +652,7 @@ impl FecEncoder {
             }
         }
 
+        let burst_detected = max_contiguous_ones(fb.missing_mask) >= BURST_TRIGGER_CONSECUTIVE;
         if self.harq && fb.missing_mask != 0 {
             let already_sent_same = self.harq_last_feedback_base == Some(fb.cumulative_id)
                 && self.harq_last_missing_mask == fb.missing_mask;
@@ -532,27 +660,49 @@ impl FecEncoder {
                 self.harq_last_feedback_base = Some(fb.cumulative_id);
                 self.harq_last_missing_mask = fb.missing_mask;
                 let mut missing_in_window = 0usize;
+                let mut missing_even = false;
+                let mut missing_odd = false;
                 for bit in 0..32u32 {
                     if (fb.missing_mask & (1u32 << bit)) != 0 {
                         let id = fb.cumulative_id + u64::from(bit);
                         if self.window.iter().any(|s| s.id == id) {
                             missing_in_window += 1;
+                            if (id & 1) == 0 {
+                                missing_even = true;
+                            } else {
+                                missing_odd = true;
+                            }
                         }
                     }
                 }
+                let interleave_harq = v2_active && (use_interleave || burst_detected);
                 let to_send = missing_in_window.min(MAX_HARQ_REPAIRS_PER_FEEDBACK);
-                for _ in 0..to_send {
+                let mut lanes = Vec::with_capacity(2);
+                if missing_even {
+                    lanes.push(0u64);
+                }
+                if missing_odd {
+                    lanes.push(1u64);
+                }
+                for i in 0..to_send {
                     if self.pending_repairs.len() >= MAX_PENDING_REPAIRS {
                         break;
                     }
-                    if let Some(repair) = self.build_repair_over_tail(self.window.len()) {
+                    let repair = if interleave_harq && !lanes.is_empty() {
+                        let lane = lanes[i % lanes.len()];
+                        self.build_interleaved_repair_for_lane(lane)
+                            .or_else(|| self.build_repair_over_tail(self.window.len()))
+                    } else {
+                        self.build_repair_over_tail(self.window.len())
+                    };
+                    if let Some(repair) = repair {
                         self.pending_repairs.push_back(repair);
                     }
                 }
             }
         }
 
-        recovered
+        (recovered, burst_detected)
     }
 }
 
@@ -694,16 +844,22 @@ impl FecDecoder {
         if repair.window_len == 0 || repair.window_len > MAX_WINDOW_LEN {
             return Vec::new();
         }
-        let end_id = repair
+        let stride: u64 = if (repair.seed & SEED_INTERLEAVE_FLAG) != 0 {
+            2
+        } else {
+            1
+        };
+        let last_id = repair
             .base_id
-            .saturating_add(u64::from(repair.window_len));
-        if end_id <= self.cumulative_id {
+            .saturating_add(u64::from(repair.window_len - 1).saturating_mul(stride));
+        if last_id < self.cumulative_id {
             return Vec::new();
         }
 
         let mut coeffs = Vec::new();
         let mut rhs = repair.data.to_vec();
-        for id in repair.base_id..end_id {
+        for step in 0..u64::from(repair.window_len) {
+            let id = repair.base_id.saturating_add(step.saturating_mul(stride));
             let c = gf256::coeff(repair.seed, id);
             if let Some(known) = self.received.get(&id) {
                 if known.len() > rhs.len() {
@@ -721,9 +877,10 @@ impl FecDecoder {
             return Vec::new();
         }
 
-        let eq_end = end_id - 1;
+        let eq_end = last_id;
         self.max_seen_id = Some(self.max_seen_id.map_or(eq_end, |m| m.max(eq_end)));
-        if self.equations.len() >= self.window_size {
+        let max_equations = self.window_size.max(MAX_WINDOW_LEN as usize);
+        if self.equations.len() >= max_equations {
             self.equations.remove(0);
         }
         self.equations.push(LinearEquation { coeffs, rhs });
@@ -808,8 +965,9 @@ impl FecDecoder {
     }
 
     fn advance_and_prune(&mut self) {
+        let span = self.window_size.max(MAX_WINDOW_LEN as usize);
         if let Some(max_seen) = self.max_seen_id {
-            let floor = max_seen.saturating_sub((self.window_size * 3) as u64);
+            let floor = max_seen.saturating_sub((span * 3) as u64);
             if self.cumulative_id < floor {
                 self.cumulative_id = floor;
             }
@@ -818,9 +976,9 @@ impl FecDecoder {
             self.cumulative_id += 1;
         }
         if let Some(max_seen) = self.max_seen_id {
-            let recv_floor = max_seen.saturating_sub((self.window_size * 2) as u64);
+            let recv_floor = max_seen.saturating_sub((span * 2) as u64);
             self.received.retain(|&id, _| id >= recv_floor);
-            let deliv_floor = max_seen.saturating_sub((self.window_size * 4) as u64);
+            let deliv_floor = max_seen.saturating_sub((span * 4) as u64);
             self.delivered_ids.retain(|&id| id >= deliv_floor);
             self.recently_recovered.retain(|&id| id >= deliv_floor);
             self.equations
@@ -860,7 +1018,16 @@ impl FecDecoder {
         }
         let reported_end = base.saturating_add(32);
         self.recently_recovered.retain(|&id| id >= reported_end);
-        if !self.recently_recovered.is_empty() {
+        // Only re-arm immediately if another recovered ID still fits within the
+        // reportable 32-bit window starting at `cumulative_id`. IDs further ahead
+        // will be reported once `cumulative_id` advances, avoiding a tight
+        // non-ack-eliciting `FEC_FEEDBACK` spin loop.
+        let next_reportable_end = self.cumulative_id.saturating_add(32);
+        if self
+            .recently_recovered
+            .iter()
+            .any(|&id| id < next_reportable_end)
+        {
             self.feedback_dirty = true;
         }
         Some(FecFeedback {
@@ -877,12 +1044,20 @@ pub(super) struct FecState {
     rx_enabled: bool,
     is_client: bool,
     peer_enabled: bool,
+    peer_v2: bool,
     tx_gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    tx_v2_gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     mode: FecMode,
     fixed_redundancy: f32,
     harq: bool,
     harq_cancelled_streams: u64,
     suppressed_congestion_events: u64,
+    telemetry_announced: bool,
+    last_telemetry_sent: Option<Instant>,
+    last_telemetry_recovered: u64,
+    last_telemetry_suppressed: u64,
+    peer_recovered_packets: u64,
+    peer_suppressed_duplicates: u64,
     pub(super) controller: FecController,
     pub(super) encoder: FecEncoder,
     pub(super) decoder: FecDecoder,
@@ -899,12 +1074,20 @@ impl FecState {
             rx_enabled,
             is_client,
             peer_enabled: false,
+            peer_v2: false,
             tx_gate: cfg.tx_gate.clone(),
+            tx_v2_gate: cfg.tx_v2_gate.clone(),
             mode: cfg.mode,
             fixed_redundancy: cfg.fixed_redundancy,
             harq: cfg.harq,
             harq_cancelled_streams: 0,
             suppressed_congestion_events: 0,
+            telemetry_announced: false,
+            last_telemetry_sent: None,
+            last_telemetry_recovered: 0,
+            last_telemetry_suppressed: 0,
+            peer_recovered_packets: 0,
+            peer_suppressed_duplicates: 0,
             controller: FecController::new(&cfg),
             encoder: FecEncoder::new(&cfg),
             decoder: FecDecoder::new(&cfg),
@@ -922,11 +1105,21 @@ impl FecState {
             return false;
         }
         if self.is_client {
-            self.tx_gate
-                .as_ref()
-                .is_some_and(|g| g.load(Relaxed))
+            self.tx_gate.as_ref().is_some_and(|g| g.load(Relaxed))
         } else {
             self.peer_enabled
+        }
+    }
+
+    #[inline]
+    pub(super) fn v2_active(&self) -> bool {
+        if !self.tx_active() {
+            return false;
+        }
+        if self.is_client {
+            self.tx_v2_gate.as_ref().is_none_or(|g| g.load(Relaxed))
+        } else {
+            self.peer_v2
         }
     }
 
@@ -939,6 +1132,54 @@ impl FecState {
         if self.rx_enabled {
             self.peer_enabled = true;
         }
+    }
+
+    pub(super) fn on_peer_v2_seen(&mut self) {
+        if self.rx_enabled {
+            self.peer_enabled = true;
+            self.peer_v2 = true;
+        }
+    }
+
+    fn should_send_telemetry(&self, now: Instant) -> bool {
+        if !self.v2_active() {
+            return false;
+        }
+        if self.is_client && !self.telemetry_announced {
+            return true;
+        }
+        let changed = self.decoder.recovered_packets != self.last_telemetry_recovered
+            || self.decoder.suppressed_duplicates != self.last_telemetry_suppressed;
+        if !changed {
+            return false;
+        }
+        self.last_telemetry_sent
+            .is_none_or(|t| now.saturating_duration_since(t) >= TELEMETRY_MIN_INTERVAL)
+    }
+
+    pub(super) fn can_send_telemetry(&self, now: Instant, max_size: usize) -> bool {
+        max_size >= FecTelemetry::SIZE_BOUND && self.should_send_telemetry(now)
+    }
+
+    pub(super) fn take_telemetry(&mut self, now: Instant) -> Option<FecTelemetry> {
+        if !self.should_send_telemetry(now) {
+            return None;
+        }
+        self.telemetry_announced = true;
+        self.last_telemetry_sent = Some(now);
+        self.last_telemetry_recovered = self.decoder.recovered_packets;
+        self.last_telemetry_suppressed = self.decoder.suppressed_duplicates;
+        Some(FecTelemetry {
+            recovered_packets: self.decoder.recovered_packets,
+            suppressed_duplicates: self.decoder.suppressed_duplicates,
+        })
+    }
+
+    pub(super) fn on_telemetry_received(&mut self, t: FecTelemetry) {
+        self.on_peer_v2_seen();
+        self.peer_recovered_packets = self.peer_recovered_packets.max(t.recovered_packets);
+        self.peer_suppressed_duplicates =
+            self.peer_suppressed_duplicates.max(t.suppressed_duplicates);
     }
 
     pub(super) fn can_send_repair(&self, max_size: usize) -> bool {
@@ -1009,7 +1250,9 @@ impl FecState {
 
     pub(super) fn on_source_sent(&mut self, id: u64, raw: &[u8], is_interactive: bool) {
         let redundancy = self.controller.target_redundancy_for(is_interactive);
-        self.encoder.push_source(id, raw, redundancy, is_interactive);
+        let use_interleave = self.v2_active() && self.controller.is_burst_mode();
+        self.encoder
+            .push_source(id, raw, redundancy, is_interactive, use_interleave);
     }
 
     pub(super) fn is_confirmed_recovered(&self, sid: u64) -> bool {
@@ -1044,11 +1287,20 @@ impl FecState {
     }
 
     pub(super) fn on_repair_received(&mut self, repair: FecRepair) -> Vec<(u64, Bytes)> {
+        if (repair.seed & SEED_INTERLEAVE_FLAG) != 0 {
+            self.on_peer_v2_seen();
+        }
         self.decoder.on_repair_received(repair)
     }
 
     pub(super) fn on_feedback(&mut self, fb: FecFeedback) -> Vec<u64> {
-        self.encoder.on_feedback(fb)
+        let v2_active = self.v2_active();
+        let use_interleave = v2_active && self.controller.is_burst_mode();
+        let (recovered, burst_detected) = self.encoder.on_feedback(fb, v2_active, use_interleave);
+        if burst_detected {
+            self.controller.trigger_burst();
+        }
+        recovered
     }
 
     pub(super) fn take_feedback(&mut self) -> Option<FecFeedback> {
@@ -1070,6 +1322,10 @@ impl FecState {
             dropped_oversized_repairs: self.encoder.dropped_oversized_repairs,
             suppressed_congestion_events: self.suppressed_congestion_events,
             policer_backoff_events: self.controller.policer_backoff_events(),
+            peer_recovered_packets: self.peer_recovered_packets,
+            peer_suppressed_duplicates: self.peer_suppressed_duplicates,
+            burst_interleave_repairs: self.encoder.burst_interleave_repairs,
+            burst_events: self.controller.burst_events(),
             loss_ewma: self.controller.loss_rate(),
             target_redundancy: if self.tx_active() {
                 self.controller.target_redundancy()
@@ -1096,6 +1352,7 @@ mod tests {
             harq: true,
             initial_loss_rate: 0.0,
             tx_gate: None,
+            tx_v2_gate: None,
         }
     }
 
@@ -1112,7 +1369,7 @@ mod tests {
             vec![0xaa, 0xbb, 0xcc],
         ];
         for (id, p) in payloads.iter().enumerate() {
-            enc.push_source(id as u64, p, 0.25, false);
+            enc.push_source(id as u64, p, 0.25, false, false);
         }
         let repair = enc.pop_repair().expect("one repair at 4 * 0.25");
 
@@ -1143,7 +1400,7 @@ mod tests {
             .map(|i| vec![(i * 17 + 3) as u8; 40 + i * 30])
             .collect();
         for (id, p) in payloads.iter().enumerate() {
-            enc.push_source(id as u64, p, 0.40, false);
+            enc.push_source(id as u64, p, 0.40, false, false);
         }
         let mut repairs = Vec::new();
         while let Some(r) = enc.pop_repair() {
@@ -1177,9 +1434,9 @@ mod tests {
         let p0 = b"first-short".to_vec();
         let p1 = b"second-lost-payload-data".to_vec();
         let p2 = b"third-payload".to_vec();
-        enc.push_source(0, &p0, 0.0, false);
-        enc.push_source(1, &p1, 0.0, false);
-        enc.push_source(2, &p2, 1.0, false);
+        enc.push_source(0, &p0, 0.0, false, false);
+        enc.push_source(1, &p1, 0.0, false, false);
+        enc.push_source(2, &p2, 1.0, false, false);
         let repair = enc.pop_repair().unwrap();
 
         // Repair arrives FIRST before any source packets!
@@ -1199,14 +1456,14 @@ mod tests {
 
         for id in 0u64..1000 {
             let p = vec![(id & 0xff) as u8; 64];
-            enc.push_source(id, &p, 0.25, false);
+            enc.push_source(id, &p, 0.25, false, false);
             while enc.pop_repair().is_some() {}
             let _ = dec.on_source_received(id, Bytes::from(p));
         }
         assert!(enc.window.len() <= cfg.window_size as usize);
-        assert!(dec.received.len() <= (cfg.window_size as usize) * 2 + 1);
-        assert!(dec.delivered_ids.len() <= (cfg.window_size as usize) * 4 + 1);
-        assert!(dec.equations.len() <= cfg.window_size as usize);
+        assert!(dec.received.len() <= (MAX_WINDOW_LEN as usize) * 2 + 1);
+        assert!(dec.delivered_ids.len() <= (MAX_WINDOW_LEN as usize) * 4 + 1);
+        assert!(dec.equations.len() <= MAX_WINDOW_LEN as usize);
     }
 
     #[test]
@@ -1257,16 +1514,18 @@ mod tests {
         let mut enc = FecEncoder::new(&cfg);
 
         // First push a large symbol and enqueue a large repair frame.
-        enc.push_source(0, &vec![0x11u8; 1000], 1.0, false);
+        enc.push_source(0, &vec![0x11u8; 1000], 1.0, false, false);
         // Reset window so the next repair frame is small.
         enc.window.clear();
-        enc.push_source(1, &vec![0x22u8; 32], 1.0, false);
+        enc.push_source(1, &vec![0x22u8; 32], 1.0, false, false);
 
         let large_size = enc.peek_repair_encoded_size().unwrap();
         assert!(large_size > 1000);
         enc.drop_oversized_repairs(500);
 
-        let remaining = enc.pop_repair().expect("smaller repair should remain queued");
+        let remaining = enc
+            .pop_repair()
+            .expect("smaller repair should remain queued");
         assert!(remaining.encoded_size() <= 500);
         assert_eq!(remaining.base_id, 1);
         assert!(enc.pop_repair().is_none());
@@ -1389,7 +1648,15 @@ mod tests {
         assert!(!ctrl.is_congested());
 
         // Epoch 2: send rate pushed +50% (60 pkts), but policer drops extra 20 pkts (flat delivery).
-        t = feed_epoch(&mut ctrl, t + Duration::from_millis(1), 600, 40, 20, 1200, rtt);
+        t = feed_epoch(
+            &mut ctrl,
+            t + Duration::from_millis(1),
+            600,
+            40,
+            20,
+            1200,
+            rtt,
+        );
         assert_eq!(ctrl.policer_backoff_events(), 1);
         assert!(ctrl.is_congested());
         assert!(ctrl.policer_scale <= 0.5);
@@ -1401,7 +1668,15 @@ mod tests {
 
         // Subsequent clean epochs recover policer_scale back to 1.0 (2 hold + 2 recovery epochs).
         for _ in 0..4 {
-            t = feed_epoch(&mut ctrl, t + Duration::from_millis(1), 600, 40, 0, 1200, rtt);
+            t = feed_epoch(
+                &mut ctrl,
+                t + Duration::from_millis(1),
+                600,
+                40,
+                0,
+                1200,
+                rtt,
+            );
         }
         assert!((ctrl.policer_scale - 1.0).abs() < 1e-6);
         assert!(!ctrl.is_congested());
@@ -1424,7 +1699,15 @@ mod tests {
         assert_eq!(ctrl.policer_backoff_events(), 0);
 
         // Epoch 2: +50% send rate with the same 15% random floor loss (51 acked, 9 lost = 60 pkts).
-        let _ = feed_epoch(&mut ctrl, t + Duration::from_millis(1), 600, 51, 9, 1200, rtt);
+        let _ = feed_epoch(
+            &mut ctrl,
+            t + Duration::from_millis(1),
+            600,
+            51,
+            9,
+            1200,
+            rtt,
+        );
         assert_eq!(ctrl.policer_backoff_events(), 0);
         assert!(!ctrl.is_congested());
         assert!((ctrl.policer_scale - 1.0).abs() < 1e-6);
@@ -1441,7 +1724,7 @@ mod tests {
             .map(|i| vec![(i * 23 + 7) as u8; 80 + i * 16])
             .collect();
         for (id, p) in payloads.iter().enumerate() {
-            enc.push_source(id as u64, p, 0.25, false);
+            enc.push_source(id as u64, p, 0.25, false, false);
         }
         let repair = enc.pop_repair().expect("one repair at 4 * 0.25");
 
@@ -1466,7 +1749,7 @@ mod tests {
         let bit = 1 - fb.cumulative_id;
         assert_ne!(fb.recovered_mask & (1u32 << bit), 0);
 
-        let confirmed = enc.on_feedback(fb);
+        let (confirmed, _) = enc.on_feedback(fb, false, false);
         assert_eq!(confirmed, vec![1]);
         assert!(enc.is_confirmed_recovered(1));
     }
@@ -1482,11 +1765,11 @@ mod tests {
             .collect();
         for id in 0..4 {
             let r = if id == 3 { 1.0 } else { 0.0 };
-            enc.push_source(id as u64, &payloads[id], r, false);
+            enc.push_source(id as u64, &payloads[id], r, false, false);
         }
         let repair = enc.pop_repair().expect("repair over 0..4");
         for id in 4..7 {
-            enc.push_source(id as u64, &payloads[id], 0.0, false);
+            enc.push_source(id as u64, &payloads[id], 0.0, false, false);
         }
 
         // Drop symbol 1 (inside repair window) and symbol 5 (later active gap).
@@ -1505,12 +1788,209 @@ mod tests {
         assert_ne!(fb.missing_mask & (1u32 << (5 - fb.cumulative_id)), 0);
 
         assert!(!enc.has_pending_repair());
-        let confirmed = enc.on_feedback(fb);
+        let (confirmed, _) = enc.on_feedback(fb, false, false);
         assert_eq!(confirmed, vec![1]);
         assert!(enc.is_confirmed_recovered(1));
         assert!(
             enc.has_pending_repair(),
             "HARQ repair must be enqueued for missing symbol 5"
         );
+    }
+
+    #[test]
+    fn interleaved_fec_recovers_six_consecutive_burst_losses() {
+        let cfg = test_cfg(FecMode::Fixed);
+        let mut enc = FecEncoder::new(&cfg);
+        let mut dec = FecDecoder::new(&cfg);
+
+        let payloads: Vec<Vec<u8>> = (0..16)
+            .map(|i| vec![(i * 19 + 11) as u8; 80 + i * 7])
+            .collect();
+        for (id, p) in payloads.iter().enumerate() {
+            enc.push_source(id as u64, p, 0.0, false, true);
+        }
+        // Emit 3 even + 3 odd interleaved repairs covering all 16 symbols.
+        let mut repairs = Vec::new();
+        for lane in 0..6u64 {
+            let r = enc
+                .build_interleaved_repair_for_lane(lane & 1)
+                .expect("interleaved repair");
+            assert_ne!(r.seed & SEED_INTERLEAVE_FLAG, 0);
+            repairs.push(r);
+        }
+        assert_eq!(enc.burst_interleave_repairs, 6);
+
+        // Drop 6 consecutive packets: 4, 5, 6, 7, 8, 9 (3 even + 3 odd).
+        for id in (0..16).filter(|id| !(4..=9).contains(id)) {
+            let (dup, _) = dec.on_source_received(id as u64, Bytes::from(payloads[id].clone()));
+            assert!(!dup);
+        }
+        let mut recovered = BTreeMap::new();
+        for r in repairs {
+            for (id, bytes) in dec.on_repair_received(r) {
+                recovered.insert(id, bytes);
+            }
+        }
+        assert_eq!(recovered.len(), 6);
+        for id in 4..=9 {
+            assert_eq!(&recovered[&(id as u64)][..], &payloads[id][..]);
+        }
+    }
+
+    #[test]
+    fn burst_controller_triggers_on_consecutive_losses_and_missing_mask() {
+        let cfg = test_cfg(FecMode::Adaptive);
+        let mut ctrl = FecController::new(&cfg);
+        let rtt = Duration::from_millis(100);
+        let now = Instant::now();
+
+        ctrl.on_physical_loss(now, 1200, rtt, rtt);
+        ctrl.on_physical_loss(now, 1200, rtt, rtt);
+        assert!(!ctrl.is_burst_mode());
+        ctrl.on_physical_loss(now, 1200, rtt, rtt);
+        assert!(ctrl.is_burst_mode());
+        assert_eq!(ctrl.burst_events(), 1);
+
+        // Decay after BURST_HOLD_PACKETS ACKs.
+        for _ in 0..BURST_HOLD_PACKETS {
+            ctrl.on_physical_ack(now, 1200, rtt, rtt);
+        }
+        assert!(!ctrl.is_burst_mode());
+
+        // Trigger via contiguous 3-bit missing_mask in HARQ feedback.
+        let mut state = FecState::new(Some(&cfg), true);
+        state.tx_gate = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
+        state.on_feedback(FecFeedback {
+            cumulative_id: 0,
+            recovered_mask: 0,
+            missing_mask: 0b0111,
+        });
+        assert!(state.controller.is_burst_mode());
+        assert_eq!(state.controller.burst_events(), 1);
+    }
+
+    #[test]
+    fn v1_compat_never_emits_interleaved_or_telemetry() {
+        let tx_gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let tx_v2_gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cfg = FecConfig {
+            enabled: true,
+            mode: FecMode::Fixed,
+            max_redundancy: 0.50,
+            fixed_redundancy: 0.50,
+            window_size: 16,
+            tail_repair: true,
+            harq: true,
+            initial_loss_rate: 0.0,
+            tx_gate: Some(tx_gate),
+            tx_v2_gate: Some(tx_v2_gate),
+        };
+        let mut state = FecState::new(Some(&cfg), true);
+        let now = Instant::now();
+        assert!(!state.v2_active());
+        assert!(!state.can_send_telemetry(now, FecTelemetry::SIZE_BOUND));
+
+        state.controller.trigger_burst();
+        for id in 0..10u64 {
+            state.on_source_sent(id, &vec![0x33u8; 64], false);
+        }
+        while let Some(r) = state.pop_repair() {
+            assert_eq!(r.seed & SEED_INTERLEAVE_FLAG, 0);
+        }
+
+        // Server side with peer_v2 == false must also stay on v1.
+        let s_cfg = test_cfg(FecMode::Fixed);
+        let mut server = FecState::new(Some(&s_cfg), false);
+        server.on_peer_fec_seen();
+        assert!(server.tx_active());
+        assert!(!server.v2_active());
+        assert!(!server.can_send_telemetry(now, FecTelemetry::SIZE_BOUND));
+    }
+
+    #[test]
+    fn bidirectional_telemetry_piggybacks_and_throttles() {
+        let tx_gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let tx_v2_gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let c_cfg = FecConfig {
+            enabled: true,
+            mode: FecMode::Adaptive,
+            max_redundancy: 0.35,
+            fixed_redundancy: 0.20,
+            window_size: 16,
+            tail_repair: true,
+            harq: true,
+            initial_loss_rate: 0.0,
+            tx_gate: Some(tx_gate),
+            tx_v2_gate: Some(tx_v2_gate),
+        };
+        let mut client = FecState::new(Some(&c_cfg), true);
+        let t0 = Instant::now();
+
+        // Client announces v2 once immediately.
+        assert!(client.can_send_telemetry(t0, FecTelemetry::SIZE_BOUND));
+        let first = client.take_telemetry(t0).expect("initial announce");
+        assert_eq!(first.recovered_packets, 0);
+        assert!(!client.can_send_telemetry(t0, FecTelemetry::SIZE_BOUND));
+
+        // After recovery, throttled until TELEMETRY_MIN_INTERVAL elapses.
+        client.decoder.recovered_packets = 5;
+        client.decoder.suppressed_duplicates = 2;
+        assert!(!client.can_send_telemetry(t0 + Duration::from_secs(1), FecTelemetry::SIZE_BOUND));
+        let t1 = t0 + TELEMETRY_MIN_INTERVAL;
+        assert!(client.can_send_telemetry(t1, FecTelemetry::SIZE_BOUND));
+        let second = client.take_telemetry(t1).expect("throttled update");
+        assert_eq!(second.recovered_packets, 5);
+        assert_eq!(second.suppressed_duplicates, 2);
+
+        // Server receiving telemetry enables v2 and stores monotonic peer counters.
+        let s_cfg = test_cfg(FecMode::Adaptive);
+        let mut server = FecState::new(Some(&s_cfg), false);
+        assert!(!server.v2_active());
+        server.on_telemetry_received(second);
+        assert!(server.v2_active());
+        assert_eq!(server.stats().peer_recovered_packets, 5);
+        assert_eq!(server.stats().peer_suppressed_duplicates, 2);
+        // Smaller stale packet must not regress counters.
+        server.on_telemetry_received(FecTelemetry {
+            recovered_packets: 2,
+            suppressed_duplicates: 1,
+        });
+        assert_eq!(server.stats().peer_recovered_packets, 5);
+        assert_eq!(server.stats().peer_suppressed_duplicates, 2);
+    }
+
+    #[test]
+    fn take_feedback_does_not_spin_when_recovered_id_exceeds_32_past_cumulative_id() {
+        let cfg = test_cfg(FecMode::Fixed);
+        let mut dec = FecDecoder::new(&cfg);
+        dec.cumulative_id = 0;
+        dec.max_seen_id = Some(40);
+        dec.recently_recovered.insert(35);
+        dec.feedback_dirty = true;
+
+        let fb = dec.take_feedback().expect("feedback should emit once");
+        assert_eq!(fb.cumulative_id, 0);
+        assert!(!dec.has_pending_feedback(), "must not spin on id 35");
+        assert!(dec.recently_recovered.contains(&35));
+
+        // Now test mixed IDs: {85, 120, 145} with cumulative_id = 100.
+        let mut dec2 = FecDecoder::new(&cfg);
+        dec2.cumulative_id = 100;
+        dec2.max_seen_id = Some(150);
+        dec2.recently_recovered.extend([85, 120, 145]);
+        dec2.feedback_dirty = true;
+
+        let fb1 = dec2.take_feedback().expect("first feedback for 85");
+        assert_eq!(fb1.cumulative_id, 85);
+        assert_ne!(fb1.recovered_mask & (1u32 << 0), 0);
+        assert!(dec2.has_pending_feedback(), "120 must remain reportable");
+
+        let fb2 = dec2.take_feedback().expect("second feedback for 120");
+        assert_eq!(fb2.cumulative_id, 100);
+        assert_ne!(fb2.recovered_mask & (1u32 << 20), 0);
+        assert!(!dec2.has_pending_feedback(), "must not spin on 145");
+        assert!(dec2.recently_recovered.contains(&145));
     }
 }

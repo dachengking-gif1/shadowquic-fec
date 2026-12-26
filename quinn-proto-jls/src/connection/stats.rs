@@ -58,6 +58,7 @@ pub struct FrameStats {
     pub fec_src: u64,
     pub fec_repair: u64,
     pub fec_feedback: u64,
+    pub fec_telemetry: u64,
 }
 
 impl FrameStats {
@@ -101,6 +102,7 @@ impl FrameStats {
             Frame::FecSrc(_) => self.fec_src += 1,
             Frame::FecRepair(_) => self.fec_repair += 1,
             Frame::FecFeedback(_) => self.fec_feedback += 1,
+            Frame::FecTelemetry(_) => self.fec_telemetry += 1,
         }
     }
 }
@@ -135,6 +137,7 @@ impl std::fmt::Debug for FrameStats {
             .field("FEC_SRC", &self.fec_src)
             .field("FEC_REPAIR", &self.fec_repair)
             .field("FEC_FEEDBACK", &self.fec_feedback)
+            .field("FEC_TELEMETRY", &self.fec_telemetry)
             .finish()
     }
 }
@@ -190,6 +193,14 @@ pub struct FecStats {
     pub suppressed_congestion_events: u64,
     /// Number of adaptive FEC backoff events triggered by delivery-rate policer detection
     pub policer_backoff_events: u64,
+    /// Remote peer's reported reconstructed source symbols (via `FEC_TELEMETRY`)
+    pub peer_recovered_packets: u64,
+    /// Remote peer's reported suppressed late duplicates (via `FEC_TELEMETRY`)
+    pub peer_suppressed_duplicates: u64,
+    /// Total stride-2 even/odd interleaved repair frames emitted during burst loss
+    pub burst_interleave_repairs: u64,
+    /// Number of times consecutive burst loss mode was triggered
+    pub burst_events: u64,
     /// Current EWMA physical loss estimate (0.0..=1.0)
     pub loss_ewma: f32,
     /// Current adaptive/fixed target repair redundancy ratio

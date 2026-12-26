@@ -8,21 +8,26 @@
 
 ### 相对原版的主要新增与改进
 
-1. **1-RTT GF(256) 自适应前向纠错（FEC）与 HARQ**
+1. **1-RTT GF(256) 自适应前向纠错（FEC v2）与 HARQ**
    - Cauchy 滑动窗口喷泉码原地修包、尾包保护（`tail-repair`）、交互/大流 QoS 分级调度；
+   - 突发丢包奇偶交织编码（连续 3 包丢失或 `missing_mask` 触发 stride-2 交织 + 窗口自适应扩展至 24，抗连续 6–8 包突发黑洞），通过 `EnableFec(2)` 自动协商并回退兼容 `v1` 节点；
    - HARQ 早停与重传取消（含单包窗口头恢复反馈修复）、FEC 感知 BBR 误降速抑制、交付率限速器识别退让（Policer Backoff）；
    - 通过协议协商自动启用，与原版客户端/服务端保持向后兼容。
-2. **高丢包 GSO 稳定性加固**
+2. **双栈 / 多地址健康路由与黑洞快速切换（`extra-addrs`）**
+   - 支持配置 `extra-addrs`（或域名双栈解析），多连接槽按地址轮换并实时按丢包与 RTT 评分择优分发；
+   - 探测失败或 0-RTT 黑洞超时自动进入指数退避冷却（30s → 300s）并当次请求透明故障切换。
+3. **高丢包 GSO 稳定性加固**
    - `FEC_SRC` 推迟至全部填充完成后按最终明文精确编码；
    - 短于 `segment_size` 的 `FEC_SRC` 自动截断 GSO 批、`segment_size < MIN_PACKET_SPACE` 独立小包直接单发；
    - 异常恢复负载降级为告警跳过，避免单个异常帧拖断整条连接。
-3. **AES-256-GCM 持久化 0-RTT 会话缓存（`session-cache`）**
+4. **AES-256-GCM 持久化 0-RTT 会话缓存（`session-cache`）**
    - 跨客户端重启持久化加密的 TLS 1.3 会话票据及温启动 RTT / 丢包估值；
    - LIFO 最新票据优先、失效票据自动淘汰，并为未确认 0-RTT 握手提供 5s 超时兜底。
-4. **协议隐蔽性与伪装增强**
+5. **协议隐蔽性与伪装增强**
    - Chrome PQ 指纹、`PADDING` 包长整形、连接轮换等（详见 [document/custom-protocol.md](./document/custom-protocol.md)）。
-5. **可观测性 REST API 与内置监控页**
-   - 新增 `GET /api/v1/fec_stats`、`GET /api/v1/fec_history`（24h 分钟级 1440 点环形缓存）、`GET /api/v1/health`（含 100ms UDP 回环自检）及内置 `GET /fec` 仪表盘（左图 Y 轴 100% 封顶）。
+6. **双向 FEC 遥测同步、BBR 带宽估算与监控页**
+   - 新增私有 1-RTT 帧 `FEC_TELEMETRY`（`0x3ec3`，非 ack-eliciting）双向同步对端 `recovered_packets` / `suppressed_duplicates`；
+   - `GET /api/v1/fec_stats`、`GET /api/v1/fec_history`（24h 分钟级 1440 点环形缓存）新增对端修包、突发交织计数及 BBR 估算带宽（`total_bbr_bandwidth_bps` / `max_bbr_bandwidth_bps` / `min_rtt_ms`），内置 `GET /fec` 与 Squirrelboard 插件同步展示。
 
 ### 默认开启说明 & 最小配置示例
 

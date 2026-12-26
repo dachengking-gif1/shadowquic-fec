@@ -4235,6 +4235,7 @@ fn fec_src_stream_gso_keeps_repairs_separate() {
         harq: true,
         initial_loss_rate: 0.0,
         tx_gate: Some(gate),
+        tx_v2_gate: None,
     }));
     let mut s_tp = TransportConfig::default();
     s_tp.fec_config(Some(FecConfig {

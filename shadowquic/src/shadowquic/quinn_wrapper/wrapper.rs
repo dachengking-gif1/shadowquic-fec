@@ -336,6 +336,7 @@ pub fn gen_client_transport_config(
     cfg: &ShadowQuicClientCfg,
     cached_rtt_us: Arc<AtomicU64>,
     fec_tx_gate: Arc<AtomicBool>,
+    fec_v2_gate: Arc<AtomicBool>,
     initial_loss_rate: f32,
 ) -> TransportConfig {
     let mut tp_cfg = TransportConfig::default();
@@ -420,10 +421,11 @@ pub fn gen_client_transport_config(
     if cfg.chrome_parrot {
         tp_cfg.chrome_initial_rtt_us(cached_rtt_us);
     }
-    tp_cfg.fec_config(
-        cfg.fec
-            .to_quinn_fec_config_with_loss(Some(fec_tx_gate), initial_loss_rate),
-    );
+    tp_cfg.fec_config(cfg.fec.to_quinn_fec_config_with_gates(
+        Some(fec_tx_gate),
+        Some(fec_v2_gate),
+        initial_loss_rate,
+    ));
 
     if let Some(idle) = idle_timeout {
         tp_cfg.max_idle_timeout(quinn::IdleTimeout::try_from(idle).ok());
@@ -566,6 +568,7 @@ pub fn gen_client_cfg_with_store(
         cfg,
         cached_rtt_us,
         fec_tx_gate,
+        Arc::new(AtomicBool::new(false)),
         restored_loss_ppm as f32 / 1_000_000.0,
     );
     let mut config = ClientConfig::new(Arc::new(

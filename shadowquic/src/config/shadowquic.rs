@@ -243,6 +243,17 @@ impl FecCfg {
         tx_gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         initial_loss_rate: f32,
     ) -> Option<quinn_proto::FecConfig> {
+        self.to_quinn_fec_config_with_gates(tx_gate, None, initial_loss_rate)
+    }
+
+    /// Convert to `quinn_proto::FecConfig` with explicit v1/v2 activation gates and warm loss rate.
+    #[cfg(feature = "shadowquic-quinn")]
+    pub fn to_quinn_fec_config_with_gates(
+        &self,
+        tx_gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        tx_v2_gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        initial_loss_rate: f32,
+    ) -> Option<quinn_proto::FecConfig> {
         if !self.enabled {
             return None;
         }
@@ -259,6 +270,7 @@ impl FecCfg {
             harq: self.harq,
             initial_loss_rate: initial_loss_rate.clamp(0.0, 0.50),
             tx_gate,
+            tx_v2_gate,
         })
     }
 }
@@ -329,6 +341,7 @@ impl Default for ShadowQuicClientCfg {
             password: Default::default(),
             username: Default::default(),
             addr: Default::default(),
+            extra_addrs: Vec::new(),
             server_name: Default::default(),
             alpn: Default::default(),
             initial_mtu: default_initial_mtu(),
@@ -406,6 +419,10 @@ pub struct ShadowQuicClientCfg {
     pub password: String,
     /// Shadowquic server address. example: `127.0.0.0.1:443`, `www.server.com:443`, `[ff::f1]:4443`
     pub addr: String,
+    /// Optional additional server addresses (e.g. IPv6 companion or backup endpoint)
+    /// used for dual-stack racing, automatic blackhole failover, and dynamic health routing.
+    #[serde(default)]
+    pub extra_addrs: Vec<String>,
     /// Server name, must be the same as the server jls_upstream
     /// domain name
     pub server_name: String,

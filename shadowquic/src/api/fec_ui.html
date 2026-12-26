@@ -44,8 +44,9 @@ canvas{width:100%;height:220px;display:block;margin-top:8px}
 <div class="grid">
   <div class="card"><div class="label">Active FEC Conns</div><div id="vConns" class="val">-</div><div id="vUptime" class="sub">uptime: -</div></div>
   <div class="card"><div class="label">Physical Loss EWMA</div><div id="vLoss" class="val" style="color:var(--amber)">-</div><div class="sub">real-time max</div></div>
-  <div class="card"><div class="label">Adaptive Redundancy</div><div id="vRed" class="val" style="color:var(--blue)">-</div><div class="sub">0% when loss &lt; 2%</div></div>
-  <div class="card"><div class="label">Recovered Packets</div><div id="vRec" class="val" style="color:var(--green)">-</div><div id="vDup" class="sub">suppressed dup: -</div></div>
+  <div class="card"><div class="label">Adaptive Redundancy</div><div id="vRed" class="val" style="color:var(--blue)">-</div><div id="vBurst" class="sub">interleave: -</div></div>
+  <div class="card"><div class="label">Recovered Packets</div><div id="vRec" class="val" style="color:var(--green)">-</div><div id="vDup" class="sub">local / peer / dup</div></div>
+  <div class="card"><div class="label">BBR Bandwidth Est.</div><div id="vBbr" class="val" style="color:#58a6ff">-</div><div id="vBbrSub" class="sub">max: - · RTT: -</div></div>
   <div class="card"><div class="label">HARQ Cancelled</div><div id="vHarq" class="val" style="color:var(--purple)">-</div><div id="vCc" class="sub">CC suppressed: -</div></div>
   <div class="card"><div class="label">Loopback UDP Self-Check</div><div id="vUdp" class="val">-</div><div id="vDrop" class="sub">oversized dropped: -</div></div>
 </div>
@@ -122,8 +123,12 @@ async function refreshAll(){
     document.getElementById("vUptime").textContent="uptime: "+fmtDur(health.uptime_secs||0);
     document.getElementById("vLoss").textContent=(stats.max_loss_ewma*100).toFixed(2)+"%";
     document.getElementById("vRed").textContent=(stats.max_target_redundancy*100).toFixed(2)+"%";
-    document.getElementById("vRec").textContent=stats.recovered_packets;
-    document.getElementById("vDup").textContent="suppressed dup: "+stats.suppressed_duplicates;
+    document.getElementById("vBurst").textContent="burst interleave: "+(stats.burst_interleave_repairs??0)+" (events: "+(stats.burst_events??0)+")";
+    const localRec=stats.recovered_packets??0,peerRec=stats.peer_recovered_packets??0;
+    document.getElementById("vRec").textContent=localRec+peerRec;
+    document.getElementById("vDup").textContent="local "+localRec+" · peer "+peerRec+" · dup "+((stats.suppressed_duplicates??0)+(stats.peer_suppressed_duplicates??0));
+    document.getElementById("vBbr").textContent=((stats.total_bbr_bandwidth_bps??0)/1e6).toFixed(1)+" Mbps";
+    document.getElementById("vBbrSub").textContent="max "+((stats.max_bbr_bandwidth_bps??0)/1e6).toFixed(1)+" Mbps · RTT "+(stats.min_rtt_ms??0).toFixed(0)+" ms";
     document.getElementById("vHarq").textContent=stats.harq_cancelled_streams;
     document.getElementById("vCc").textContent="CC suppressed: "+stats.suppressed_congestion_events+" · policer: "+(stats.policer_backoff_events??0);
     document.getElementById("vUdp").textContent=health.udp_loopback_ok?"OK":"FAIL";
@@ -135,7 +140,9 @@ async function refreshAll(){
       {name:"Redundancy",color:"#58a6ff",data:samples.map(x=>+(x.max_target_redundancy*100).toFixed(2))}
     ],5,"%");
     drawLines("cRec",[
-      {name:"Recovered",color:"#3fb950",data:samples.map(x=>x.recovered_delta)},
+      {name:"Local Rec",color:"#3fb950",data:samples.map(x=>x.recovered_delta)},
+      {name:"Peer Rec",color:"#2ea043",data:samples.map(x=>x.peer_recovered_delta||0)},
+      {name:"Interleave",color:"#f0883e",data:samples.map(x=>x.burst_interleave_delta||0)},
       {name:"HARQ Cancel",color:"#bc8cff",data:samples.map(x=>x.harq_cancelled_delta)},
       {name:"CC Suppressed",color:"#58a6ff",data:samples.map(x=>x.suppressed_congestion_delta)},
       {name:"Policer Backoff",color:"#f85149",data:samples.map(x=>x.policer_backoff_delta||0)}

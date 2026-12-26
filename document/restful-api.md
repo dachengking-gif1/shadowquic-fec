@@ -182,7 +182,14 @@ currently active connections and totals retained from closed connections:
   "suppressed_duplicates": 18,
   "dropped_oversized_repairs": 0,
   "suppressed_congestion_events": 380,
-  "policer_backoff_events": 0
+  "policer_backoff_events": 0,
+  "peer_recovered_packets": 120,
+  "peer_suppressed_duplicates": 85,
+  "burst_interleave_repairs": 64,
+  "burst_events": 4,
+  "total_bbr_bandwidth_bps": 125000000,
+  "max_bbr_bandwidth_bps": 80000000,
+  "min_rtt_ms": 172.5
 }
 ```
 
@@ -190,8 +197,9 @@ currently active connections and totals retained from closed connections:
 60-second entries (24 hours). Each sample contains:
 `ts_unix`, `active_connections`, `active_fec_connections`, `max_loss_ewma`,
 `max_target_redundancy`, `fec_src_tx_delta`, `fec_repair_tx_delta`,
-`recovered_delta`, `harq_cancelled_delta`, `suppressed_congestion_delta`, and
-`policer_backoff_delta`.
+`recovered_delta`, `harq_cancelled_delta`, `suppressed_congestion_delta`,
+`policer_backoff_delta`, `peer_recovered_delta`, `burst_interleave_delta`, and
+`total_bbr_bandwidth_bps`.
 
 `GET /api/v1/health` runs a 100 ms local UDP loopback self-check and returns:
 
