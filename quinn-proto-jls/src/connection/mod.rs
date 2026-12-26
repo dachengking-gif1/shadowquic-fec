@@ -3792,10 +3792,12 @@ impl Connection {
             {
                 repair.encode(buf);
                 if self.config.chrome_parrot || self.config.early_data_jitter {
-                    let rem = max_size.saturating_sub(buf.len());
-                    if rem >= 8 {
-                        let pad_len = self.rng.random_range(0..=24usize.min(rem));
-                        buf.resize(buf.len() + pad_len, 0);
+                    let cur_frame_len = buf.len().saturating_sub(pre_payload_len);
+                    let max_frame_len = max_size.saturating_sub(pre_payload_len);
+                    let target_len =
+                        shaped_1rtt_frame_target(cur_frame_len, max_frame_len, true, &mut self.rng);
+                    if target_len > cur_frame_len {
+                        buf.resize(pre_payload_len + target_len, 0);
                     }
                 }
                 sent.non_retransmits = true;
@@ -3913,12 +3915,27 @@ impl Connection {
                     .write_stream_frames(buf, data_max_size, self.config.send_fairness);
             self.stats.frame_tx.stream += sent.stream_frames.len() as u64;
 
+            let more_data_pending =
+                self.streams.can_send_stream_data() || !self.datagrams.outgoing.is_empty();
             if let Some((sid, pre_fec_src, after_fec_src)) = fec_src_state {
                 if buf.len() > after_fec_src {
                     let payload_len = buf.len() - after_fec_src;
                     let is_interactive = sent_datagrams || payload_len <= 256;
-                    let enqueue_tail =
-                        !self.streams.can_send_stream_data() && self.datagrams.outgoing.is_empty();
+                    let enqueue_tail = !more_data_pending;
+                    if (self.config.chrome_parrot || self.config.early_data_jitter) && enqueue_tail
+                    {
+                        let cur_frame_len = buf.len().saturating_sub(pre_payload_len);
+                        let max_frame_len = data_max_size.saturating_sub(pre_payload_len);
+                        let target_len = shaped_1rtt_frame_target(
+                            cur_frame_len,
+                            max_frame_len,
+                            false,
+                            &mut self.rng,
+                        );
+                        if target_len > cur_frame_len {
+                            buf.resize(pre_payload_len + target_len, 0);
+                        }
+                    }
                     sent.fec_source_id = Some(sid);
                     sent.fec_src_deferred =
                         Some((sid, after_fec_src, is_interactive, enqueue_tail));
@@ -3929,12 +3946,26 @@ impl Connection {
             }
 
             if (self.config.chrome_parrot || self.config.early_data_jitter)
-                && sent.stream_frames.iter().any(|s| s.offsets.start < 2048)
+                && (sent_datagrams || !sent.stream_frames.is_empty())
             {
-                let rem = max_size.saturating_sub(buf.len());
-                if rem >= 96 {
-                    let pad_len = self.rng.random_range(8..=64usize).min(rem);
-                    buf.resize(buf.len() + pad_len, 0);
+                if !more_data_pending {
+                    let cur_frame_len = buf.len().saturating_sub(pre_payload_len);
+                    let max_frame_len = max_size.saturating_sub(pre_payload_len);
+                    let target_len = shaped_1rtt_frame_target(
+                        cur_frame_len,
+                        max_frame_len,
+                        false,
+                        &mut self.rng,
+                    );
+                    if target_len > cur_frame_len {
+                        buf.resize(pre_payload_len + target_len, 0);
+                    }
+                } else if sent.stream_frames.iter().any(|s| s.offsets.start < 2048) {
+                    let rem = max_size.saturating_sub(buf.len());
+                    if rem >= 96 {
+                        let pad_len = self.rng.random_range(8..=64usize).min(rem);
+                        buf.resize(buf.len() + pad_len, 0);
+                    }
                 }
             }
         }
@@ -4946,6 +4977,43 @@ impl SentFrames {
     }
 }
 
+/// Realistic HTTP/3 / QUIC 1-RTT payload-length mimicry buckets (frame-area bytes).
+const MIMIC_1RTT_BUCKETS: [usize; 7] = [128, 256, 384, 512, 768, 1024, 1200];
+
+/// Computes a disguised target frame-area length (bytes since `pre_payload_len`),
+/// strictly clamped to `max_frame_len`, to flatten packet-length histograms against
+/// ML/DPI traffic analysis without ever violating MTU / FEC symbol budgets.
+pub(crate) fn shaped_1rtt_frame_target(
+    cur_frame_len: usize,
+    max_frame_len: usize,
+    is_fec_repair: bool,
+    rng: &mut impl Rng,
+) -> usize {
+    if cur_frame_len >= max_frame_len {
+        return cur_frame_len;
+    }
+    if is_fec_repair && cur_frame_len >= 960 {
+        let rem = max_frame_len - cur_frame_len;
+        // Blend bulk FEC_REPAIR frames into full-MTU traffic (60%) or spread
+        // smoothly across the remaining headroom (40%) to eliminate bimodal spikes.
+        return if rng.random_range(0..10u8) < 6 {
+            max_frame_len
+        } else {
+            cur_frame_len + rng.random_range(0..=rem)
+        };
+    }
+    let base = MIMIC_1RTT_BUCKETS
+        .iter()
+        .copied()
+        .find(|&b| b >= cur_frame_len)
+        .unwrap_or(max_frame_len);
+    // Add 0..=23 bytes of jitter so bucket edges aren't razor-sharp histogram spikes.
+    let jitter = rng.random_range(0..=23usize);
+    base.saturating_add(jitter)
+        .min(max_frame_len)
+        .max(cur_frame_len)
+}
+
 /// Compute the negotiated idle timeout based on local and remote max_idle_timeout transport parameters.
 ///
 /// According to the definition of max_idle_timeout, a value of `0` means the timeout is disabled; see <https://www.rfc-editor.org/rfc/rfc9000#section-18.2-4.4.1.>
@@ -5072,6 +5140,67 @@ mod tests {
         for (left, right, result) in test_params {
             assert_eq!(negotiate_max_idle_timeout(left, right), result);
             assert_eq!(negotiate_max_idle_timeout(right, left), result);
+        }
+    }
+
+    #[test]
+    fn shaped_1rtt_frame_target_respects_buckets_and_limits() {
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+
+        let mut rng = StdRng::seed_from_u64(0x5EED_CAFE);
+        let max_len = 1350;
+
+        let cases = [
+            (40usize, 128usize),
+            (130, 256),
+            (300, 384),
+            (600, 768),
+            (900, 1024),
+            (1100, 1200),
+            (1250, max_len),
+        ];
+        for (cur, bucket) in cases {
+            for _ in 0..64 {
+                let target = shaped_1rtt_frame_target(cur, max_len, false, &mut rng);
+                assert!(target >= cur, "target {target} < cur {cur}");
+                assert!(target >= bucket, "target {target} < bucket {bucket}");
+                assert!(
+                    target <= bucket.saturating_add(23).min(max_len),
+                    "target {target} exceeded jittered bucket {bucket} (max {max_len})"
+                );
+            }
+        }
+
+        // Tight max_frame_len must clamp strictly and never exceed limit.
+        for _ in 0..32 {
+            let target = shaped_1rtt_frame_target(40, 132, false, &mut rng);
+            assert!((128..=132).contains(&target));
+        }
+
+        // cur >= max_frame_len stays unchanged.
+        assert_eq!(shaped_1rtt_frame_target(1350, 1350, false, &mut rng), 1350);
+        assert_eq!(shaped_1rtt_frame_target(1400, 1350, true, &mut rng), 1400);
+
+        // Bulk FEC_REPAIR (>= 960) blends into full MTU (~60%) and stays in [cur..=max_len].
+        let mut hit_max = 0usize;
+        let samples = 400usize;
+        for _ in 0..samples {
+            let target = shaped_1rtt_frame_target(1200, max_len, true, &mut rng);
+            assert!((1200..=max_len).contains(&target));
+            if target == max_len {
+                hit_max += 1;
+            }
+        }
+        assert!(
+            hit_max > 160 && hit_max < 320,
+            "expected ~60% full-MTU FEC_REPAIR hits, got {hit_max}/{samples}"
+        );
+
+        // Small FEC_REPAIR (< 960) snaps to the same realistic buckets as light-load traffic.
+        for _ in 0..64 {
+            let target = shaped_1rtt_frame_target(200, max_len, true, &mut rng);
+            assert!((256..=279).contains(&target));
         }
     }
 }

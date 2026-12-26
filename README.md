@@ -24,7 +24,7 @@
    - 跨客户端重启持久化加密的 TLS 1.3 会话票据及温启动 RTT / 丢包估值；
    - LIFO 最新票据优先、失效票据自动淘汰，并为未确认 0-RTT 握手提供 5s 超时兜底。
 5. **协议隐蔽性与伪装增强**
-   - Chrome PQ 指纹、`PADDING` 包长整形、连接轮换等（详见 [document/custom-protocol.md](./document/custom-protocol.md)）。
+   - Chrome PQ 指纹、全流程 1-RTT 包长拟态（`FEC_REPAIR` 大包向满 MTU/宽区间对齐消除双峰分布、轻载/尾包按 `[128, 256, 384, 512, 768, 1024, 1200] + 0..23B` 分桶填充，大流 GSO 零额外开销）、连接轮换等（详见 [document/custom-protocol.md](./document/custom-protocol.md)）。
 6. **双向 FEC 遥测同步、BBR 带宽估算与监控页**
    - 新增私有 1-RTT 帧 `FEC_TELEMETRY`（`0x3ec3`，非 ack-eliciting）双向同步对端 `recovered_packets` / `suppressed_duplicates`；
    - `GET /api/v1/fec_stats`、`GET /api/v1/fec_history`（24h 分钟级 1440 点环形缓存）新增对端修包、突发交织计数及 BBR 估算带宽（`total_bbr_bandwidth_bps` / `max_bbr_bandwidth_bps` / `min_rtt_ms`），内置 `GET /fec` 与 Squirrelboard 插件同步展示。

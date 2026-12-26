@@ -106,8 +106,11 @@ ShadowQUIC 依赖 JLS 在 TLS 1.3 `ClientHello.random`（32 字节）与连接 I
    不同大厂 QUIC 服务器的 `Server Initial` 起始包号、SCID 长度、证书链 Brotli 压缩体积及传输参数各不相同（例如 Apple CDN 起始包号从 `0` 开始，Google GFE 从 `1` 开始）。服务端启动时会自动向配置的 `jls-upstream` 发送真实 QUIC Initial 探测包，提取起始包号、SCID 长度与部分传输参数并校准回包证书链的 Brotli 压缩长度，使正常连接与回退连接在握手阶段尽量保持一致。
 2. **取消 `Server Initial` 零填充并与 `Handshake` 紧凑同包粘连（`realistic_server_initial`）**
    原生 `quinn` 会把 `Server Initial` 强行补 `0x00` 填满整个 UDP 包，导致握手回包膨胀且结构异于主流 CDN。改造后服务端取消了 `Server Initial` 尾部的零字节填充，在装完真实的 `ACK + ServerHello`（含后量子 `1120` 字节密文）后，直接在**同一个 UDP 数据报**尾部紧挨着粘连 `0xe0` 开头的 `Server Handshake` 加密包，与主流 HTTP/3 服务器回包结构完全一致。
-3. **早期数据流随机填充抖动（`early_data_jitter`）与去除 `quinn` 暴露参数**
-   在连接刚建立的前 `2048` 字节流数据阶段，客户端与服务端均会在剩余空间允许时随机追加 `8～64` 字节的 QUIC `PADDING` 帧，打散代理握手头（如 `SOCKSADDR`、扩展序言）的固定包长统计特征；同时服务端统一关闭 `grease_quic_bit` 并移除 `min_ack_delay` 参数。
+3. **全流程 1-RTT 包长拟态与去除 `quinn` 暴露参数（`chrome-parrot` / `early_data_jitter`）**
+   在客户端（默认 `chrome-parrot: true`）与服务端（默认 `early_data_jitter: true`）双向自动生效，覆盖连接全生命周期：
+   - **轻载 / 尾包分桶填充（零大流开销）**：对不含后续积压数据（`!more_data_pending`）的 1-RTT `STREAM` / `DATAGRAM` 包（覆盖 DNS、聊天消息、小 API 请求、突发尾包，且同时作用于 `FEC_SRC` 与非 FEC 路径，在交互 QoS 分级判定之后执行以免误降级），按拟态桶 `[128, 256, 384, 512, 768, 1024, 1200]` 向上对齐并叠加 `0～23` 字节随机抖动（严格钳制于 `data_max_size` / `fec_cap_abs`，不引发超长修复包丢弃）。持续满载大流与 GSO 批发送保持 `0` 字节额外填充，纯 ACK / `FEC_FEEDBACK` / `FEC_TELEMETRY` 控制小包保持原样不膨胀；非尾包的早期 `offset < 2048` 流保留 `8～64` 字节随机抖动。
+   - **`FEC_REPAIR` 修复包尺寸伪装**：大体积修复包（帧区 `>= 960` 字节）按约 `60%` 概率补齐至满 MTU、约 `40%` 概率均匀散布于剩余区间，消除与 `FEC_SRC` 之间固定偏移的双峰特征；小体积修复包（`< 960` 字节）与轻载流量复用同一套分桶 + 抖动策略。
+   - 服务端同步关闭 `grease_quic_bit` 并移除 `min_ack_delay` 参数。
 
 ---
 

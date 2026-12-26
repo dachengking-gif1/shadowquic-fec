@@ -4281,6 +4281,172 @@ fn fec_src_stream_gso_keeps_repairs_separate() {
 }
 
 #[test]
+fn mimicry_pads_light_load_and_fec_repair_without_oversized_drops() {
+    let _guard = subscribe();
+    let c_gate = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let s_gate = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let mut c_tp = TransportConfig::default();
+    c_tp.early_data_jitter(true).fec_config(Some(FecConfig {
+        enabled: true,
+        mode: FecMode::Fixed,
+        max_redundancy: 0.35,
+        fixed_redundancy: 0.30,
+        window_size: 16,
+        tail_repair: true,
+        harq: true,
+        initial_loss_rate: 0.0,
+        tx_gate: Some(c_gate),
+        tx_v2_gate: None,
+    }));
+
+    let mut s_tp = TransportConfig::default();
+    s_tp.early_data_jitter(true).fec_config(Some(FecConfig {
+        enabled: true,
+        mode: FecMode::Fixed,
+        max_redundancy: 0.35,
+        fixed_redundancy: 0.30,
+        window_size: 16,
+        tail_repair: true,
+        harq: true,
+        initial_loss_rate: 0.0,
+        tx_gate: Some(s_gate),
+        tx_v2_gate: None,
+    }));
+
+    let mut pair = Pair::default();
+    let mut c_cfg = client_config();
+    c_cfg.transport_config(Arc::new(c_tp));
+    let mut s_cfg = server_config();
+    s_cfg.transport_config(Arc::new(s_tp));
+    pair.server.set_server_config(Some(Arc::new(s_cfg)));
+    let (client_ch, server_ch) = pair.connect_with(c_cfg);
+
+    // 1. Light-load interactive stream messages should be bucket-padded (>= 128B frame area,
+    //    so total UDP datagram is well above ~70B raw length).
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let mut light_sizes = Vec::new();
+    for msg in [vec![0x11u8; 40], vec![0x22u8; 100], vec![0x33u8; 64]] {
+        pair.client_send(client_ch, s).write(&msg).unwrap();
+        let mut out = Vec::new();
+        let now = pair.time;
+        while let Some(t) = pair
+            .client_conn_mut(client_ch)
+            .poll_transmit(now, 10, &mut out)
+        {
+            if let Some(seg) = t.segment_size {
+                for chunk in out[..t.size].chunks(seg) {
+                    light_sizes.push(chunk.len());
+                }
+            } else {
+                light_sizes.push(t.size);
+            }
+            out.clear();
+        }
+        // Drive delivery via pair so ACKs progress cleanly before next light-load burst.
+        pair.drive();
+    }
+    assert!(
+        light_sizes.iter().any(|&sz| sz >= 128),
+        "expected bucket-padded light-load 1-RTT packet >= 128B, got {light_sizes:?}"
+    );
+    // Ensure no small light-load data packet leaked out around the raw 60-95B band.
+    // (Tiny ACK/FEC_FEEDBACK control packets are < 60B and intentionally unpadded.)
+    for &sz in &light_sizes {
+        assert!(
+            !(60..128).contains(&sz),
+            "unexpected unshaped light-load packet size {sz} in {light_sizes:?}"
+        );
+    }
+
+    // Also send a small datagram and ensure it gets bucket-padded.
+    pair.client_datagrams(client_ch)
+        .send(Bytes::from_static(&[0x55; 48]), false)
+        .unwrap();
+    let mut dg_sizes = Vec::new();
+    let mut out = Vec::new();
+    let now = pair.time;
+    while let Some(t) = pair
+        .client_conn_mut(client_ch)
+        .poll_transmit(now, 10, &mut out)
+    {
+        dg_sizes.push(t.size);
+        out.clear();
+    }
+    assert!(
+        dg_sizes.iter().any(|&sz| sz >= 128),
+        "expected bucket-padded datagram >= 128B, got {dg_sizes:?}"
+    );
+
+    // 2. Bulk 64 KB transfer with simulated packet drop verifies FEC_REPAIR recovers
+    //    packets and dropped_oversized_repairs stays strictly 0.
+    let payload = vec![0xABu8; 64 * 1024];
+    let bulk_s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let mut written = 0;
+    while written < payload.len() {
+        let n = pair
+            .client_send(client_ch, bulk_s)
+            .write(&payload[written..])
+            .unwrap();
+        written += n;
+        if n == 0 {
+            pair.drive();
+        }
+    }
+    pair.client_send(client_ch, bulk_s).finish().unwrap();
+
+    // Drive client transmit into `pair.client.outbound`, split any GSO batch, and drop
+    // one mid-window packet before letting `pair.drive()` deliver everything.
+    let mut dropped = 0usize;
+    let mut pkt_idx = 0usize;
+    for _ in 0..40 {
+        let now = pair.time;
+        pair.client.drive(now, pair.server.addr);
+        let mut kept = std::collections::VecDeque::new();
+        while let Some((t, data)) = pair.client.outbound.pop_front() {
+            let seg = t.segment_size.unwrap_or(t.size).max(1);
+            for chunk in data.chunks(seg) {
+                pkt_idx += 1;
+                if dropped == 0 && pkt_idx == 2 && chunk.len() >= 128 {
+                    dropped += 1;
+                    continue;
+                }
+                kept.push_back((
+                    Transmit {
+                        destination: t.destination,
+                        ecn: t.ecn,
+                        size: chunk.len(),
+                        segment_size: None,
+                        src_ip: t.src_ip,
+                    },
+                    chunk.to_vec().into(),
+                ));
+            }
+        }
+        pair.client.outbound = kept;
+        pair.drive();
+    }
+
+    let c_stats = pair.client_conn_mut(client_ch).stats();
+    let s_stats = pair.server_conn_mut(server_ch).stats();
+    assert!(dropped >= 1, "expected to drop at least 1 packet");
+    assert!(c_stats.frame_tx.fec_repair > 0, "expected FEC_REPAIR tx");
+    assert_eq!(
+        c_stats.fec.dropped_oversized_repairs, 0,
+        "client must never drop oversized FEC_REPAIR"
+    );
+    assert_eq!(
+        s_stats.fec.dropped_oversized_repairs, 0,
+        "server must never drop oversized FEC_REPAIR"
+    );
+    assert!(
+        s_stats.fec.recovered_packets > 0,
+        "expected server to recover dropped packet via disguised FEC_REPAIR, got {:?}",
+        s_stats.fec
+    );
+}
+
+#[test]
 fn datagram_gso() {
     let _guard = subscribe();
     let mut pair = Pair::default();
