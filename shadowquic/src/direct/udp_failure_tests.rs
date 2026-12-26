@@ -95,6 +95,8 @@ async fn check_dns_failure(over_stream: bool, established: bool) {
                 username: "udp-test".into(),
                 password: "udp-test-password".into(),
                 over_stream,
+                // Keep both associations on one shared QUIC connection.
+                max_connections: 1,
                 // A UDP failure must terminate independently of TCP's timeout.
                 half_close_timeout: 0,
                 ..Default::default()

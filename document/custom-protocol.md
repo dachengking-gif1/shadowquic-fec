@@ -140,7 +140,7 @@ ShadowQUIC 依赖 JLS 在 TLS 1.3 `ClientHello.random`（32 字节）与连接 I
 
 ### 6. 1-RTT GF(256) 自适应前向纠错（FEC）与 HARQ
 
-为对抗跨境晚高峰 UDP 丢包而不引入固定带宽浪费，项目在 `quinn-proto-jls` 内实现了私有 1-RTT 前向纠错子层，**仅在客户端与服务端同时配置 `fec.enabled: true` 并通过 `EnableFec(1)` 协商成功后生效**：
+为对抗跨境晚高峰 UDP 丢包而不引入固定带宽浪费，项目在 `quinn-proto-jls` 内实现了私有 1-RTT 前向纠错子层；本分支**默认开启 `fec.enabled: true`（`adaptive`、`max-redundancy: 0.35`）**，通过 `EnableFec(1)` 协商成功后生效（对接原版节点时自动降级关闭）：
 
 1. **私有 1-RTT 帧类型（绝不出现在 Initial / Handshake / 0-RTT）**
    - `FEC_SRC = 0x3ec0`（ack-eliciting）：标记受保护的 1-RTT 源包序号（`source_id`）；
@@ -148,7 +148,7 @@ ShadowQUIC 依赖 JLS 在 TLS 1.3 `ClientHello.random`（32 字节）与连接 I
    - `FEC_FEEDBACK = 0x3ec2`（non-ack-eliciting）：回传 `cumulative_id`、32 位 `recovered_mask` 与 32 位 `missing_mask`。
 2. **编码、调度与拥塞保护**
    - **滑动窗口与尾包保护**：`window-size` 支持 `2..=24`（默认 `16`），`tail-repair: true` 在突发队列排空时补发尾包修复帧；
-   - **自适应与固定模式**：`mode: adaptive`（默认）根据物理丢包 EWMA 动态调整冗余率，上限为 `max-redundancy`（`0.0..=0.50`，默认 `0.25`）；大流物理丢包 `>= 2%` 启动、交互/小包 QoS 分级 `>= 0.5%` 启动，低丢包期自动降为 `0%`；`mode: fixed` 使用 `fixed-redundancy`；
+   - **自适应与固定模式**：`mode: adaptive`（默认）根据物理丢包 EWMA 动态调整冗余率，上限为 `max-redundancy`（`0.0..=0.50`，默认 `0.35`）；大流物理丢包 `>= 2%` 启动、交互/小包 QoS 分级 `>= 0.5%` 启动，低丢包期自动降为 `0%`；`mode: fixed` 使用 `fixed-redundancy`；
    - **HARQ 与 BBR 误降速抑制**：接收端原地恢复丢失源包后立即通过 `FEC_FEEDBACK` 回报；针对孤立单包位于窗口头且 `cumulative_id` 已被推进的情况，`take_feedback` 会最多回退 `16` 个 ID 保留 `recovered_mask`（同时保证后半 `16` 位完整上报活跃空洞），使发送端能及时取消对应 `STREAM` 无用重传并抑制 BBR 误降速；
    - **交付率限速器退让（Policer Backoff）与路径迁移**：检测到发包提速但交付率持平（典型 ISP/云厂商令牌桶限速）时自动温和降低大流冗余（保留交互流保护底线），并在路径迁移时重置 RTT 基线与清理超长待发修复包。
 3. **高丢包 GSO 稳定性加固**
@@ -190,9 +190,9 @@ outbound:
   over-stream: false                  # UDP 走原生 QUIC Datagram，低延迟无队头阻塞
   fw-mark: 255                        # OpenWrt 路由器配合 PassWall / PassWall2 本机透明代理时必填，防止死循环
   fec:
-    enabled: true                     # 需客户端与服务端同时开启才会生效
+    enabled: true                     # 本分支默认 true；对接原版节点会自动降级
     mode: adaptive                    # adaptive | fixed
-    max-redundancy: 0.35              # 0.0..=0.50（默认 0.25）
+    max-redundancy: 0.35              # 0.0..=0.50（默认 0.35）
     window-size: 16                   # 2..=24（默认 16）
     tail-repair: true
     harq: true
@@ -220,9 +220,9 @@ inbound:
   zero-rtt: true
   gso: true
   fec:
-    enabled: true                     # 需客户端与服务端同时开启才会生效
+    enabled: true                     # 本分支默认 true；对接原版节点会自动降级
     mode: adaptive                    # adaptive | fixed
-    max-redundancy: 0.35              # 0.0..=0.50（默认 0.25）
+    max-redundancy: 0.35              # 0.0..=0.50（默认 0.35）
     window-size: 16                   # 2..=24（默认 16）
     tail-repair: true
     harq: true

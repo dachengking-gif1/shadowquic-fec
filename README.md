@@ -24,15 +24,20 @@
 5. **可观测性 REST API 与内置监控页**
    - 新增 `GET /api/v1/fec_stats`、`GET /api/v1/fec_history`（24h 分钟级 1440 点环形缓存）、`GET /api/v1/health`（含 100ms UDP 回环自检）及内置 `GET /fec` 仪表盘（左图 Y 轴 100% 封顶）。
 
-### 最小配置示例（可选）
+### 默认开启说明 & 最小配置示例
+
+本分支默认开启以下魔改特性（均可按需在 YAML 中显式设为 `false` / `0` 关闭；FEC 会在握手协商时自动兼容原版节点并优雅降级）：
+- `fec.enabled: true`（`mode: adaptive`、`max-redundancy: 0.35`、`window-size: 16`、`tail-repair: true`、`harq: true`）
+- `chrome-parrot: true`、`max-connections: 2`、`connection-rotate-secs: 1200`（客户端）
+- `session-cache` 因路径与操作系统相关，代码默认不启用，已在 [client.yaml](./shadowquic/config_examples/client.yaml) 示例中开启
 
 ```yaml
-# 客户端（outbound）与服务端（inbound）均支持 fec 字段；session-cache 仅客户端使用
-session-cache: "/tmp/shadowquic-session.bin" # client only
+# 客户端（outbound）与服务端（inbound）均默认启用 fec；session-cache 仅客户端使用
+session-cache: "shadowquic-session.bin" # client only
 fec:
   enabled: true
   mode: adaptive          # adaptive | fixed
-  max-redundancy: 0.35    # 0.0..=0.50 (default 0.25)
+  max-redundancy: 0.35    # 0.0..=0.50 (default 0.35)
   window-size: 16         # 2..=24 (default 16)
   tail-repair: true
   harq: true

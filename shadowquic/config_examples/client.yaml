@@ -14,19 +14,18 @@ outbounds:
     initial-mtu: 1300
     congestion-control: bbr
     zero-rtt: true
-    chrome-parrot: false # Enable Google Chrome 155 QUIC + TLS ClientHello fingerprint masquerading (1250B Chaos Initials, PQ X25519MLKEM768, ML-DSA sigalgs, trust_anchors 0xca34, Brotli cert compression, GREASE ECH, ALPS, Chrome TPs, 0-len SCID)
-    max-connections: 1 # Number of concurrent QUIC connections using distinct local UDP source ports
-    connection-rotate-secs: 1200 # Smoothly rotate QUIC 5-tuple every N seconds (0 disables rotation)
+    chrome-parrot: true # Enable Google Chrome 155 QUIC + TLS ClientHello fingerprint masquerading (default true; 1250B Chaos Initials, PQ X25519MLKEM768, ML-DSA sigalgs, trust_anchors 0xca34, Brotli cert compression, GREASE ECH, ALPS, Chrome TPs, 0-len SCID)
+    max-connections: 2 # Number of concurrent QUIC connections using distinct local UDP source ports (default 2)
+    connection-rotate-secs: 1200 # Smoothly rotate QUIC 5-tuple every N seconds (default 1200; 0 disables rotation)
     # max-mtu: 1452 # Optional path MTU discovery ceiling (e.g. 1452 for IPv4 PPPoE)
-    # session-cache: "/tmp/shadowquic-session.bin" # Optional AES-256-GCM encrypted persistent 0-RTT ticket & warm RTT/loss cache
-    # fec: # Optional 1-RTT GF(256) sliding-window FEC + HARQ (must also be enabled on server)
-    #   enabled: true
-    #   mode: adaptive # adaptive | fixed
-    #   max-redundancy: 0.25 # 0.0..=0.50 (default 0.25)
-    #   fixed-redundancy: 0.20 # used when mode is fixed (0.0..=0.50, default 0.20)
-    #   window-size: 16 # 2..=24 (default 16)
-    #   tail-repair: true # emit repair symbol when outgoing burst drains (default true)
-    #   harq: true # incremental HARQ feedback and retransmit cancellation (default true)
+    session-cache: "shadowquic-session.bin" # AES-256-GCM encrypted persistent 0-RTT ticket & warm RTT/loss cache
+    fec: # 1-RTT GF(256) sliding-window FEC + HARQ (enabled by default; gracefully degrades with vanilla peers)
+      enabled: true
+      mode: adaptive # adaptive | fixed
+      max-redundancy: 0.35 # 0.0..=0.50 (default 0.35)
+      window-size: 16 # 2..=24 (default 16)
+      tail-repair: true # emit repair symbol when outgoing burst drains (default true)
+      harq: true # incremental HARQ feedback and retransmit cancellation (default true)
     gso: true # Enable Quinn Generic Segmentation Offload (GSO)
     over-stream: false  # true for udp over stream, false for udp over datagram
 # Build with --features plugin to enable request routing. Use either inline

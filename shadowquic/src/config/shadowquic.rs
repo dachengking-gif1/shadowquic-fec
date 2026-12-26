@@ -166,8 +166,11 @@ pub enum FecModeCfg {
     Fixed,
 }
 
+fn default_fec_enabled() -> bool {
+    true
+}
 fn default_fec_max_redundancy() -> f32 {
-    0.25
+    0.35
 }
 fn default_fec_fixed_redundancy() -> f32 {
     0.20
@@ -186,13 +189,13 @@ fn default_fec_harq() -> bool {
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct FecCfg {
-    /// Enable 1-RTT GF(256) FEC + HARQ (default false).
-    #[serde(default)]
+    /// Enable 1-RTT GF(256) FEC + HARQ (default true).
+    #[serde(default = "default_fec_enabled")]
     pub enabled: bool,
     /// Redundancy scheduling mode (default `adaptive`).
     #[serde(default)]
     pub mode: FecModeCfg,
-    /// Maximum proactive repair redundancy ratio (0.0..=0.50, default 0.25).
+    /// Maximum proactive repair redundancy ratio (0.0..=0.50, default 0.35).
     #[serde(default = "default_fec_max_redundancy")]
     pub max_redundancy: f32,
     /// Target redundancy ratio when `mode: fixed` (0.0..=0.50, default 0.20).
@@ -212,7 +215,7 @@ pub struct FecCfg {
 impl Default for FecCfg {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: default_fec_enabled(),
             mode: FecModeCfg::Adaptive,
             max_redundancy: default_fec_max_redundancy(),
             fixed_redundancy: default_fec_fixed_redundancy(),
@@ -657,10 +660,12 @@ mod tests {
 
     #[test]
     fn chrome_parrot_defaults_and_parses_on_client() {
-        assert!(!ShadowQuicClientCfg::default().chrome_parrot);
+        assert!(ShadowQuicClientCfg::default().chrome_parrot);
 
         let default_client: ShadowQuicClientCfg = serde_saphyr::from_str(CLIENT).unwrap();
-        assert!(!default_client.chrome_parrot);
+        assert!(default_client.chrome_parrot);
+        assert_eq!(default_client.max_connections, 2);
+        assert_eq!(default_client.connection_rotate_secs, 1200);
 
         let parrot_client: ShadowQuicClientCfg =
             serde_saphyr::from_str(&format!("{CLIENT}chrome-parrot: true\n")).unwrap();
@@ -724,11 +729,16 @@ mod tests {
     #[test]
     fn fec_cfg_defaults_parses_and_rejects_unknown_fields() {
         let default_client: ShadowQuicClientCfg = serde_saphyr::from_str(CLIENT).unwrap();
-        assert!(!default_client.fec.enabled);
+        assert!(default_client.fec.enabled);
         assert_eq!(default_client.fec.mode, FecModeCfg::Adaptive);
+        assert!((default_client.fec.max_redundancy - 0.35).abs() < 1e-6);
         assert_eq!(default_client.fec.window_size, 16);
         assert!(default_client.fec.tail_repair);
         assert!(default_client.fec.harq);
+
+        let disabled_yaml = format!("{CLIENT}fec:\n  enabled: false\n");
+        let disabled: ShadowQuicClientCfg = serde_saphyr::from_str(&disabled_yaml).unwrap();
+        assert!(!disabled.fec.enabled);
 
         let yaml = format!(
             "{CLIENT}fec:\n  enabled: true\n  mode: fixed\n  max-redundancy: 0.4\n  fixed-redundancy: 0.3\n  window-size: 12\n  tail-repair: false\n  harq: true\n"

@@ -308,7 +308,10 @@ async fn fec_backward_compatibility_mixed_peers() {
         enabled: true,
         ..Default::default()
     };
-    let fec_off = FecCfg::default();
+    let fec_off = FecCfg {
+        enabled: false,
+        ..Default::default()
+    };
 
     for (name, c_fec, s_fec) in [
         ("client_on_server_off", fec_on.clone(), fec_off.clone()),
@@ -332,8 +335,11 @@ async fn fec_recovers_udp_and_tcp_under_20_percent_1rtt_loss() {
     const PKTS: usize = 40;
 
     // Baseline without FEC
-    let (socks_off, tasks_off, up_off, down_off) =
-        start_pair(FecCfg::default(), FecCfg::default(), 5).await;
+    let fec_off = FecCfg {
+        enabled: false,
+        ..Default::default()
+    };
+    let (socks_off, tasks_off, up_off, down_off) = start_pair(fec_off.clone(), fec_off, 5).await;
     socks5_tcp_echo(socks_off, tcp_echo, &vec![0x11u8; 2048]).await;
     let ok_off = socks5_udp_probe(socks_off, udp_echo, PKTS, 8).await;
     let d_off = (

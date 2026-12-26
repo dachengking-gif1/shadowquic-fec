@@ -1014,10 +1014,10 @@ pub const CHROME_PARROT_MAX_IDLE_TIMEOUT_MS: u32 = 30_000;
 pub const CHROME_PARROT_MAX_DATAGRAM_FRAME_SIZE: usize = 65_536;
 
 pub fn default_chrome_parrot() -> bool {
-    false
+    true
 }
 pub fn default_max_connections() -> usize {
-    1
+    2
 }
 pub fn default_connection_rotate_secs() -> u64 {
     1200
