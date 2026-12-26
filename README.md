@@ -2,6 +2,44 @@
 
  A 0-RTT QUIC Proxy with SNI camouflage 
 
+## Fork 说明 / Fork & Custom Enhancements
+
+> **非官方修改版 / Unofficial Fork**：本仓库基于 [spongebob888/shadowquic](https://github.com/spongebob888/shadowquic)（MIT 许可证，原作者版权声明完整保留于 [LICENSE](./LICENSE)）进行二次开发，并在内嵌的 `quinn-proto-jls` 与 `rustls-jls` crate 中实现了对应的传输层与 TLS 扩展。如遇本分支新增功能（FEC、会话缓存、监控接口等）相关问题，请在本仓库提交或自行排查，**勿打扰上游原作者**。
+
+### 相对原版的主要新增与改进
+
+1. **1-RTT GF(256) 自适应前向纠错（FEC）与 HARQ**
+   - Cauchy 滑动窗口喷泉码原地修包、尾包保护（`tail-repair`）、交互/大流 QoS 分级调度；
+   - HARQ 早停与重传取消（含单包窗口头恢复反馈修复）、FEC 感知 BBR 误降速抑制、交付率限速器识别退让（Policer Backoff）；
+   - 通过协议协商自动启用，与原版客户端/服务端保持向后兼容。
+2. **高丢包 GSO 稳定性加固**
+   - `FEC_SRC` 推迟至全部填充完成后按最终明文精确编码；
+   - 短于 `segment_size` 的 `FEC_SRC` 自动截断 GSO 批、`segment_size < MIN_PACKET_SPACE` 独立小包直接单发；
+   - 异常恢复负载降级为告警跳过，避免单个异常帧拖断整条连接。
+3. **AES-256-GCM 持久化 0-RTT 会话缓存（`session-cache`）**
+   - 跨客户端重启持久化加密的 TLS 1.3 会话票据及温启动 RTT / 丢包估值；
+   - LIFO 最新票据优先、失效票据自动淘汰，并为未确认 0-RTT 握手提供 5s 超时兜底。
+4. **协议隐蔽性与伪装增强**
+   - Chrome PQ 指纹、`PADDING` 包长整形、连接轮换等（详见 [document/custom-protocol.md](./document/custom-protocol.md)）。
+5. **可观测性 REST API 与内置监控页**
+   - 新增 `GET /api/v1/fec_stats`、`GET /api/v1/fec_history`（24h 分钟级 1440 点环形缓存）、`GET /api/v1/health`（含 100ms UDP 回环自检）及内置 `GET /fec` 仪表盘（左图 Y 轴 100% 封顶）。
+
+### 最小配置示例（可选）
+
+```yaml
+# 客户端（outbound）与服务端（inbound）均支持 fec 字段；session-cache 仅客户端使用
+session-cache: "/tmp/shadowquic-session.bin" # client only
+fec:
+  enabled: true
+  mode: adaptive          # adaptive | fixed
+  max-redundancy: 0.35    # 0.0..=0.50 (default 0.25)
+  window-size: 16         # 2..=24 (default 16)
+  tail-repair: true
+  harq: true
+```
+
+---
+
  - UDP Friendly with minimum header
  - Full Cone
  - QUIC based 0-RTT
@@ -146,6 +184,7 @@ for context fields and destination rewriting.
 [ShadowQUIC Interop](https://spongebob888.github.io/shadowquic_interop)
 
 ## Acknowledgement
+ * [spongebob888/shadowquic](https://github.com/spongebob888/shadowquic) (Upstream project)
  * [JLS](https://github.com/JimmyHuang454/JLS)
  * [TUIC Protocol](https://github.com/tuic-protocol/tuic)
  * [TUIC Itsusinn fork](https://github.com/Itsusinn/tuic)
