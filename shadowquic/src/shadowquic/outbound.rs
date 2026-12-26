@@ -371,12 +371,22 @@ impl ShadowQuicClient {
         let addr =
             crate::dns::resolve_destination(&*self.addr_resolver, &self.config.addr.parse()?, None)
                 .await?;
-        let conn = self
-            .quic_end
-            .get_or_try_init(|| self.init_endpoint())
-            .await?
-            .connect(addr, &self.config.server_name)
-            .await?;
+        let owned_endpoint = if self.config.chrome_parrot {
+            // Chrome Parrot uses a 0-length local CID, so multiple concurrent
+            // connections to the same peer must bind distinct local UDP ports.
+            Some(self.init_endpoint().await?)
+        } else {
+            None
+        };
+        let conn = if let Some(ref endpoint) = owned_endpoint {
+            endpoint.connect(addr, &self.config.server_name).await?
+        } else {
+            self.quic_end
+                .get_or_try_init(|| self.init_endpoint())
+                .await?
+                .connect(addr, &self.config.server_name)
+                .await?
+        };
 
         let conn = SQConn::new(
             conn,
@@ -387,6 +397,9 @@ impl ShadowQuicClient {
             async move {
                 if let Err(x) = handle_udp_packet_recv(conn_clone).await {
                     debug!("quic connection recv loop ended: {}", x);
+                }
+                if let Some(ep) = owned_endpoint {
+                    ep.close_endpoint();
                 }
             }
             .in_current_span(),
