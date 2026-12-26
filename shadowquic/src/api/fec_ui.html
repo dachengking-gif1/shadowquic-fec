@@ -140,12 +140,12 @@ async function refreshAll(){
       {name:"Redundancy",color:"#58a6ff",data:samples.map(x=>+(x.max_target_redundancy*100).toFixed(2))}
     ],5,"%");
     drawLines("cRec",[
-      {name:"Local Rec",color:"#3fb950",data:samples.map(x=>x.recovered_delta)},
-      {name:"Peer Rec",color:"#2ea043",data:samples.map(x=>x.peer_recovered_delta||0)},
-      {name:"Interleave",color:"#f0883e",data:samples.map(x=>x.burst_interleave_delta||0)},
-      {name:"HARQ Cancel",color:"#bc8cff",data:samples.map(x=>x.harq_cancelled_delta)},
-      {name:"CC Suppressed",color:"#58a6ff",data:samples.map(x=>x.suppressed_congestion_delta)},
-      {name:"Policer Backoff",color:"#f85149",data:samples.map(x=>x.policer_backoff_delta||0)}
+      {name:"Local Rec",color:"#38bdf8",data:samples.map(x=>x.recovered_delta)},
+      {name:"Peer Rec",color:"#34d399",data:samples.map(x=>x.peer_recovered_delta||0)},
+      {name:"Interleave",color:"#f59e0b",data:samples.map(x=>x.burst_interleave_delta||0)},
+      {name:"HARQ Cancel",color:"#e879f9",data:samples.map(x=>x.harq_cancelled_delta)},
+      {name:"CC Suppressed",color:"#818cf8",data:samples.map(x=>x.suppressed_congestion_delta)},
+      {name:"Policer Backoff",color:"#ef4444",data:samples.map(x=>x.policer_backoff_delta||0)}
     ],2,"");
   }catch(e){
     err.textContent="Failed to load metrics: "+e.message+" (enter Bearer token and click Connect)";
