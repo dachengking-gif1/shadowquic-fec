@@ -1392,9 +1392,10 @@ mod tests {
                 password: "secret".into(),
             }],
             jls_upstream: crate::config::JlsUpstream {
-                addr: "gemini.google.com:443".into(),
+                addr: "127.0.0.1:9".into(),
                 ..Default::default()
             },
+            server_name: Some("gemini.google.com".into()),
             alpn: vec!["h3".into()],
             zero_rtt: true,
             ..Default::default()
@@ -1634,9 +1635,10 @@ mod tests {
                 password: "secret".into(),
             }],
             jls_upstream: crate::config::JlsUpstream {
-                addr: "gemini.google.com:443".into(),
+                addr: "127.0.0.1:9".into(),
                 ..Default::default()
             },
+            server_name: Some("gemini.google.com".into()),
             alpn: vec!["h3".into()],
             zero_rtt: true,
             ..Default::default()
@@ -1747,9 +1749,10 @@ mod tests {
                 password: "secret".into(),
             }],
             jls_upstream: crate::config::JlsUpstream {
-                addr: "gemini.google.com:443".into(),
+                addr: "127.0.0.1:9".into(),
                 ..Default::default()
             },
+            server_name: Some("gemini.google.com".into()),
             alpn: vec!["h3".into()],
             zero_rtt: true,
             min_mtu: 1280,
