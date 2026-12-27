@@ -201,7 +201,8 @@ pub struct FecCfg {
     /// Target redundancy ratio when `mode: fixed` (0.0..=0.50, default 0.20).
     #[serde(default = "default_fec_fixed_redundancy")]
     pub fixed_redundancy: f32,
-    /// Sliding encoding window size in source symbols (2..=24, default 16).
+    /// Sliding encoding window size in source symbols (2..=32, default 16). Values above 24
+    /// require negotiated FEC v3 and are clamped to 24 when talking to v2 peers.
     #[serde(default = "default_fec_window_size")]
     pub window_size: u8,
     /// Emit one repair symbol when an outgoing burst drains (default true).
@@ -243,15 +244,16 @@ impl FecCfg {
         tx_gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         initial_loss_rate: f32,
     ) -> Option<quinn_proto::FecConfig> {
-        self.to_quinn_fec_config_with_gates(tx_gate, None, initial_loss_rate)
+        self.to_quinn_fec_config_with_gates(tx_gate, None, None, initial_loss_rate)
     }
 
-    /// Convert to `quinn_proto::FecConfig` with explicit v1/v2 activation gates and warm loss rate.
+    /// Convert to `quinn_proto::FecConfig` with explicit v1/v2/v3 activation gates and warm loss rate.
     #[cfg(feature = "shadowquic-quinn")]
     pub fn to_quinn_fec_config_with_gates(
         &self,
         tx_gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         tx_v2_gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        tx_v3_gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         initial_loss_rate: f32,
     ) -> Option<quinn_proto::FecConfig> {
         if !self.enabled {
@@ -271,6 +273,7 @@ impl FecCfg {
             initial_loss_rate: initial_loss_rate.clamp(0.0, 0.50),
             tx_gate,
             tx_v2_gate,
+            tx_v3_gate,
         })
     }
 }

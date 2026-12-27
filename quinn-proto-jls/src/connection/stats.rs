@@ -59,6 +59,7 @@ pub struct FrameStats {
     pub fec_repair: u64,
     pub fec_feedback: u64,
     pub fec_telemetry: u64,
+    pub fec_v3_announce: u64,
 }
 
 impl FrameStats {
@@ -103,6 +104,7 @@ impl FrameStats {
             Frame::FecRepair(_) => self.fec_repair += 1,
             Frame::FecFeedback(_) => self.fec_feedback += 1,
             Frame::FecTelemetry(_) => self.fec_telemetry += 1,
+            Frame::FecV3Announce => self.fec_v3_announce += 1,
         }
     }
 }
@@ -138,6 +140,7 @@ impl std::fmt::Debug for FrameStats {
             .field("FEC_REPAIR", &self.fec_repair)
             .field("FEC_FEEDBACK", &self.fec_feedback)
             .field("FEC_TELEMETRY", &self.fec_telemetry)
+            .field("FEC_V3_ANNOUNCE", &self.fec_v3_announce)
             .finish()
     }
 }

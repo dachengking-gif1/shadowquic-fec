@@ -387,6 +387,13 @@ impl StreamsState {
         }
     }
 
+    /// Whether any stream at or above `min_priority` has queued send data.
+    pub(crate) fn can_send_stream_data_at_least(&self, min_priority: i32) -> bool {
+        self.pending
+            .highest_priority()
+            .is_some_and(|p| p >= min_priority)
+    }
+
     /// Whether any stream data is queued, regardless of control frames
     pub(crate) fn can_send_stream_data(&self) -> bool {
         // Reset streams may linger in the pending stream list, but will never produce stream frames
@@ -611,11 +618,32 @@ impl StreamsState {
         max_buf_size: usize,
         fair: bool,
     ) -> StreamMetaVec {
+        self.write_stream_frames_with_min_priority(buf, max_buf_size, fair, None)
+    }
+
+    /// Write STREAM frames whose stream priority is at least `min_priority` when set.
+    /// Used to keep interactive streams ahead of bulk streams under saturation.
+    pub(crate) fn write_stream_frames_with_min_priority(
+        &mut self,
+        buf: &mut Vec<u8>,
+        max_buf_size: usize,
+        fair: bool,
+        min_priority: Option<i32>,
+    ) -> StreamMetaVec {
         let mut stream_frames = StreamMetaVec::new();
         while buf.len() + frame::Stream::SIZE_BOUND < max_buf_size {
             if max_buf_size
                 .checked_sub(buf.len() + frame::Stream::SIZE_BOUND)
                 .is_none()
+            {
+                break;
+            }
+
+            if let Some(min_priority) = min_priority
+                && self
+                    .pending
+                    .highest_priority()
+                    .is_none_or(|p| p < min_priority)
             {
                 break;
             }
@@ -1600,6 +1628,54 @@ mod tests {
 
         assert!(!server.can_send_stream_data());
         assert_eq!(server.pending.len(), 0);
+    }
+
+    #[test]
+    fn min_priority_write_only_drains_interactive_streams() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 2u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_bidi_remote: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+        let id_high = streams.open(Dir::Bi).unwrap();
+        let id_low = streams.open(Dir::Bi).unwrap();
+        let mut low = SendStream {
+            id: id_low,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        low.set_priority(-10).unwrap();
+        low.write(b"bulk").unwrap();
+        let mut high = SendStream {
+            id: id_high,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        high.set_priority(10).unwrap();
+        high.write(b"dns").unwrap();
+
+        assert!(server.can_send_stream_data_at_least(1));
+        let mut buf = Vec::with_capacity(64);
+        let meta = server.write_stream_frames_with_min_priority(&mut buf, 64, true, Some(1));
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id_high);
+        assert!(server.can_send_stream_data());
+        assert!(!server.can_send_stream_data_at_least(1));
+
+        buf.clear();
+        let meta = server.write_stream_frames(&mut buf, 64, true);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id_low);
+        assert!(!server.can_send_stream_data());
     }
 
     #[test]

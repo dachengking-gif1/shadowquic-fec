@@ -109,7 +109,10 @@ impl<C: QuicConnection> SQServerConn<C> {
                 let user = user.unwrap();
                 info!(dst = %dst, "tcp connect request accepted");
                 let tcp: TcpSession = TcpSession {
-                    stream: Box::new(Unsplit { s: send, r: recv }),
+                    stream: Box::new(Unsplit {
+                        s: crate::quic::PrioritySendStream::new(self.inner.conn.clone(), send),
+                        r: recv,
+                    }),
                     dst,
                     src_addr: Some(self.inner.conn.remote_address().to_canonical()),
                     user_context: UserContext {
@@ -219,9 +222,20 @@ impl<C: QuicConnection> SQServerConn<C> {
                     ];
                     server_settings.encode(&mut send).await?;
                 }
+                ExtOpcodeConn::DiagEcho(payload) => {
+                    // Echo a bounded payload for the client-side diagnostic probe.
+                    let resp: Result<Vec<u8>, SQExtError> = if payload.len() > 64 * 1024 {
+                        Err(SQExtError::Other("diag payload too large".into()))
+                    } else {
+                        Ok(payload)
+                    };
+                    resp.encode(&mut send).await?;
+                }
                 ExtOpcodeConn::EnableFec(version) => {
                     let resp: Result<u8, SQExtError> = if !self.fec_enabled {
                         Err(SQExtError::NotAvailable)
+                    } else if version >= crate::msgs::squic::FEC_PROTO_V3 {
+                        Ok(crate::msgs::squic::FEC_PROTO_V3)
                     } else if version >= crate::msgs::squic::FEC_PROTO_V2 {
                         Ok(crate::msgs::squic::FEC_PROTO_V2)
                     } else if version == crate::msgs::squic::FEC_PROTO_V1 {

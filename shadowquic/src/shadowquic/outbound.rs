@@ -309,6 +309,7 @@ impl ShadowQuicClient {
         &self,
         fec_tx_gate: Arc<AtomicBool>,
         fec_v2_gate: Arc<AtomicBool>,
+        fec_v3_gate: Arc<AtomicBool>,
     ) -> Result<EndClient, SError> {
         let initial_loss_rate = self.cached_loss_ppm.load(Relaxed) as f32 / 1_000_000.0;
         let mut slot_cfg = self.client_cfg.clone();
@@ -317,6 +318,7 @@ impl ShadowQuicClient {
             self.cached_rtt_us.clone(),
             fec_tx_gate,
             fec_v2_gate,
+            fec_v3_gate,
             initial_loss_rate,
         )));
         EndClient::new_with_client_cfg(&self.config, slot_cfg, self.socket_factory.clone()).await
@@ -354,12 +356,17 @@ impl ShadowQuicClient {
         let mut last_err: Option<SError> = None;
         for (attempt_idx, addr) in ordered.iter().copied().enumerate() {
             let has_more = attempt_idx + 1 < ordered.len();
-            // Each QUIC connection gets its own FEC TX/v2 gates so a failed negotiation on one
+            // Each QUIC connection gets its own FEC TX/v2/v3 gates so a failed negotiation on one
             // rotated slot never disables FEC on another healthy slot.
             let fec_tx_gate = Arc::new(AtomicBool::new(false));
             let fec_v2_gate = Arc::new(AtomicBool::new(false));
+            let fec_v3_gate = Arc::new(AtomicBool::new(false));
             let endpoint = match self
-                .init_slot_endpoint(fec_tx_gate.clone(), fec_v2_gate.clone())
+                .init_slot_endpoint(
+                    fec_tx_gate.clone(),
+                    fec_v2_gate.clone(),
+                    fec_v3_gate.clone(),
+                )
                 .await
             {
                 Ok(ep) => Arc::new(ep),
@@ -616,6 +623,7 @@ impl ShadowQuicClient {
                 let fec_conn = conn.clone();
                 let fec_gate = fec_tx_gate;
                 let fec_v2 = fec_v2_gate;
+                let fec_v3 = fec_v3_gate;
                 let endpoint_guard = endpoint.clone();
                 let store_for_fec = self.session_store.clone();
                 let server_name_for_fec = self.config.server_name.clone();
@@ -641,7 +649,17 @@ impl ShadowQuicClient {
                             other => other,
                         };
                         match res {
+                            Ok(ver) if ver >= crate::msgs::squic::FEC_PROTO_V3 => {
+                                fec_v3.store(true, Relaxed);
+                                fec_v2.store(true, Relaxed);
+                                fec_gate.store(true, Relaxed);
+                                debug!(
+                                    version = ver,
+                                    "1-RTT GF(256) FEC v3 enabled (stride 3/4 interleave, window 32, telemetry sync)"
+                                );
+                            }
                             Ok(ver) if ver >= crate::msgs::squic::FEC_PROTO_V2 => {
+                                fec_v3.store(false, Relaxed);
                                 fec_v2.store(true, Relaxed);
                                 fec_gate.store(true, Relaxed);
                                 debug!(
@@ -650,16 +668,19 @@ impl ShadowQuicClient {
                                 );
                             }
                             Ok(crate::msgs::squic::FEC_PROTO_V1) => {
+                                fec_v3.store(false, Relaxed);
                                 fec_v2.store(false, Relaxed);
                                 fec_gate.store(true, Relaxed);
                                 debug!("1-RTT GF(256) FEC v1 enabled (legacy server compatibility)");
                             }
                             Ok(_) => {
+                                fec_v3.store(false, Relaxed);
                                 fec_v2.store(false, Relaxed);
                                 fec_gate.store(false, Relaxed);
                                 debug!("server declined 1-RTT FEC; keeping FEC disabled");
                             }
                             Err(err) => {
+                                fec_v3.store(false, Relaxed);
                                 fec_v2.store(false, Relaxed);
                                 fec_gate.store(false, Relaxed);
                                 debug!(%err, "1-RTT FEC negotiation failed; keeping FEC disabled");

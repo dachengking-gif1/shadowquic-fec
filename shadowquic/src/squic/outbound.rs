@@ -175,7 +175,10 @@ pub async fn handle_request<C: QuicConnection>(
                 trace!(dst = %tcp_session.dst, "tcp connect req header sent");
 
                 let u: (u64, u64) = crate::utils::copy::copy_bidirectional(
-                    &mut Unsplit { s: send, r: recv },
+                    &mut Unsplit {
+                        s: crate::quic::PrioritySendStream::new(conn.conn.clone(), send),
+                        r: recv,
+                    },
                     &mut tcp_session.stream,
                     8 * 1024,
                     8 * 1024,
@@ -208,7 +211,10 @@ pub async fn handle_request<C: QuicConnection>(
                     confirmed_flag: &conn.zero_rtt_confirmed,
                 };
                 let copy_res = crate::utils::copy::copy_bidirectional(
-                    &mut Unsplit { s: send, r: recv },
+                    &mut Unsplit {
+                        s: crate::quic::PrioritySendStream::new(conn.conn.clone(), send),
+                        r: recv,
+                    },
                     &mut replay_local,
                     8 * 1024,
                     8 * 1024,
@@ -254,7 +260,10 @@ pub async fn handle_request<C: QuicConnection>(
                     drop(captured_tx);
 
                     let u: (u64, u64) = crate::utils::copy::copy_bidirectional(
-                        &mut Unsplit { s: send, r: recv },
+                        &mut Unsplit {
+                            s: crate::quic::PrioritySendStream::new(conn.conn.clone(), send),
+                            r: recv,
+                        },
                         &mut tcp_session.stream,
                         8 * 1024,
                         8 * 1024,
@@ -385,7 +394,7 @@ pub async fn handle_request<C: QuicConnection>(
 pub async fn connect_tcp<C: QuicConnection>(
     sq_conn: &SQConn<C>,
     dst: SocksAddr,
-) -> Result<Unsplit<C::SendStream, C::RecvStream>, crate::error::SError> {
+) -> Result<Unsplit<crate::quic::PrioritySendStream<C>, C::RecvStream>, crate::error::SError> {
     let conn = sq_conn;
 
     let (mut send, recv, _id) = conn.open_bi().await?;
@@ -395,7 +404,10 @@ pub async fn connect_tcp<C: QuicConnection>(
     req.encode(&mut send).await?;
     trace!("tcp connect req header sent");
 
-    Ok(Unsplit { s: send, r: recv })
+    Ok(Unsplit {
+        s: crate::quic::PrioritySendStream::new(conn.conn.clone(), send),
+        r: recv,
+    })
 }
 
 pub async fn get_peer_conn_stats<C: QuicConnection>(
@@ -430,17 +442,18 @@ pub async fn send_h3_preface<C: QuicConnection>(sq_conn: &SQConn<C>) -> SResult<
 /// Transport Parameters stay identical to Chrome 155.
 ///
 /// Returns the negotiated FEC protocol version (`0` = declined, `1` = baseline v1,
-/// `2` = interleaved burst FEC + bidirectional `FEC_TELEMETRY`).
+/// `2` = interleaved burst FEC + bidirectional `FEC_TELEMETRY`,
+/// `3` = stride 2/3/4 interleaving + window 32).
 pub async fn negotiate_fec<C: QuicConnection>(sq_conn: &SQConn<C>) -> SResult<u8> {
     let (mut send, mut recv, _id) = sq_conn.open_bi().await?;
     let req = SQReq::SQExtension(SQExtOpcode::Conn(ExtOpcodeConn::EnableFec(
-        crate::msgs::squic::FEC_PROTO_V2,
+        crate::msgs::squic::FEC_PROTO_V3,
     )));
     req.encode(&mut send).await?;
     let resp = Result::<u8, SQExtError>::decode(&mut recv).await?;
     match resp {
         Ok(ver) if ver >= crate::msgs::squic::FEC_PROTO_V1 => {
-            Ok(ver.min(crate::msgs::squic::FEC_PROTO_V2))
+            Ok(ver.min(crate::msgs::squic::FEC_PROTO_V3))
         }
         Err(SQExtError::NotAvailable) => {
             // Backward-compatible fallback for v0.4.9-fec.1 servers supporting only version 1.

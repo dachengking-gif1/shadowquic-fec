@@ -36,6 +36,18 @@ struct Cli {
 enum Command {
     /// Run the proxy
     Run,
+    /// Inspect configuration and probe the selected ShadowQUIC outbound
+    Diag {
+        /// Tag of the outbound to diagnose (required when more than one ShadowQUIC outbound is configured)
+        #[arg(long)]
+        outbound: Option<String>,
+        /// Approximate echo probe traffic per address, in KiB (0 disables active probing)
+        #[arg(long, default_value_t = 512)]
+        probe_kib: usize,
+        /// Skip active network probes and only print passive configuration diagnostics
+        #[arg(long)]
+        no_active: bool,
+    },
     /// Call SQuic control-plane APIs using the outbound config
     /// The username must be admin or permission will get denied by server.
     Api {
@@ -71,7 +83,7 @@ enum ApiCommand {
 async fn main() {
     let cli = Cli::parse();
     let content = std::fs::read_to_string(cli.config).expect("can't open config yaml file");
-    let cfg: Config = match serde_saphyr::from_str(&content) {
+    let cfg: Config = match Config::from_yaml_str(&content) {
         Ok(cfg) => cfg,
         Err(e) => {
             eprintln!("failed to parse config file: {e}");
@@ -90,6 +102,21 @@ async fn main() {
             let _ =
                 std::env::current_dir().inspect(|x| info!("current working directory: {:?}", x));
             manager.run().await.expect("shadowquic stopped");
+        }
+        Command::Diag {
+            outbound,
+            probe_kib,
+            no_active,
+        } => {
+            let probe_bytes = if no_active {
+                0
+            } else {
+                probe_kib.saturating_mul(1024).min(4096 * 1024)
+            };
+            if let Err(error) = shadowquic::diag::run(cfg, outbound, probe_bytes).await {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
         }
         Command::Api { outbound, command } => {
             let result = match select_api_outbound(cfg, outbound.as_deref()) {

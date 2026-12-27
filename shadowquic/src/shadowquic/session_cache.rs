@@ -34,8 +34,27 @@ use ring::{
 const MAGIC: &[u8; 8] = b"SQSC0001";
 const MAX_TICKETS_PER_SERVER: usize = 8;
 const MAX_CACHE_FILE_BYTES: usize = 1024 * 1024;
-/// Discard cached physical loss estimates older than 2 hours (diurnal tide changes).
-const WARM_LOSS_TTL_SECS: u64 = 7200;
+/// Half-life for cached physical loss estimates. A stale high-loss estimate decays
+/// quickly after an idle period, while short reconnect gaps still warm-start FEC.
+const WARM_LOSS_HALF_LIFE_SECS: u64 = 15 * 60;
+/// Loss estimates below this floor (0.1%) are treated as clean after decay.
+const WARM_LOSS_MIN_PPM: u32 = 1_000;
+
+/// Decay a persisted physical-loss estimate exponentially with idle time.
+///
+/// The estimate halves every [`WARM_LOSS_HALF_LIFE_SECS`] seconds of idle time.
+fn decay_warm_loss_ppm(loss_ppm: u32, idle_secs: u64) -> u32 {
+    if loss_ppm == 0 || idle_secs == 0 {
+        return loss_ppm;
+    }
+    let factor = 0.5f64.powf(idle_secs as f64 / WARM_LOSS_HALF_LIFE_SECS as f64);
+    let decayed = (f64::from(loss_ppm) * factor).round() as u32;
+    if decayed < WARM_LOSS_MIN_PPM {
+        0
+    } else {
+        decayed
+    }
+}
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -212,11 +231,7 @@ impl PersistentClientSessionStore {
             return None;
         }
         let now = now_unix_secs();
-        let warm_loss = if now.saturating_sub(saved_at) <= WARM_LOSS_TTL_SECS {
-            loss_ppm
-        } else {
-            0
-        };
+        let warm_loss = decay_warm_loss_ppm(loss_ppm, now.saturating_sub(saved_at));
         let _ = kx_hint_code;
         for _ in 0..ticket_count {
             let sni_len =
@@ -403,7 +418,18 @@ mod tests {
     }
 
     #[test]
-    fn warm_loss_expires_after_two_hours() {
+    fn warm_loss_decays_by_half_every_fifteen_minutes() {
+        assert_eq!(decay_warm_loss_ppm(180_000, 0), 180_000);
+        assert_eq!(decay_warm_loss_ppm(180_000, 15 * 60), 90_000);
+        assert_eq!(decay_warm_loss_ppm(180_000, 30 * 60), 45_000);
+        assert_eq!(decay_warm_loss_ppm(180_000, 45 * 60), 22_500);
+        // Below the 0.1% floor after a long idle period, the estimate is cleared.
+        assert_eq!(decay_warm_loss_ppm(180_000, 3 * 60 * 60), 0);
+        assert_eq!(decay_warm_loss_ppm(0, 10), 0);
+    }
+
+    #[test]
+    fn warm_loss_decays_on_load_with_idle_time() {
         let provider = {
             #[cfg(feature = "aws-lc-rs")]
             {
@@ -464,10 +490,10 @@ mod tests {
         );
         assert_eq!((rtt2, loss2), (245_000, 180_000));
 
-        // Craft an expired payload (saved 3 hours ago): RTT kept, stale loss cleared.
+        // A payload saved 30 minutes ago keeps half the loss estimate twice over.
         let key = derive_key("u", "p", "gateway.icloud.com");
         let mut stale = Vec::new();
-        stale.extend_from_slice(&(now_unix_secs().saturating_sub(10_800)).to_be_bytes());
+        stale.extend_from_slice(&(now_unix_secs().saturating_sub(1_800)).to_be_bytes());
         stale.extend_from_slice(&245_000u64.to_be_bytes());
         stale.extend_from_slice(&180_000u32.to_be_bytes());
         stale.extend_from_slice(&0u16.to_be_bytes());
@@ -475,6 +501,20 @@ mod tests {
         std::fs::write(&path, encrypt_blob(&key, &stale).unwrap()).unwrap();
 
         let (_store3, rtt3, loss3) = PersistentClientSessionStore::load_or_new(
+            path.clone(),
+            "u",
+            "p",
+            "gateway.icloud.com",
+            &provider,
+            &verifier_dyn,
+            &creds,
+        );
+        assert_eq!((rtt3, loss3), (245_000, 45_000));
+
+        // Craft a payload saved 3 hours ago: far below the floor, so loss clears while RTT stays.
+        stale[..8].copy_from_slice(&now_unix_secs().saturating_sub(10_800).to_be_bytes());
+        std::fs::write(&path, encrypt_blob(&key, &stale).unwrap()).unwrap();
+        let (_store4, rtt4, loss4) = PersistentClientSessionStore::load_or_new(
             path,
             "u",
             "p",
@@ -483,7 +523,7 @@ mod tests {
             &verifier_dyn,
             &creds,
         );
-        assert_eq!((rtt3, loss3), (245_000, 0));
+        assert_eq!((rtt4, loss4), (245_000, 0));
     }
 
     #[test]

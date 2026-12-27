@@ -4236,6 +4236,7 @@ fn fec_src_stream_gso_keeps_repairs_separate() {
         initial_loss_rate: 0.0,
         tx_gate: Some(gate),
         tx_v2_gate: None,
+        tx_v3_gate: None,
     }));
     let mut s_tp = TransportConfig::default();
     s_tp.fec_config(Some(FecConfig {
@@ -4281,6 +4282,56 @@ fn fec_src_stream_gso_keeps_repairs_separate() {
 }
 
 #[test]
+fn fec_v3_announce_reaches_server_and_enables_gateway_tx() {
+    let _guard = subscribe();
+    let tx = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let tx_v2 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let tx_v3 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut c_tp = TransportConfig::default();
+    c_tp.fec_config(Some(FecConfig {
+        enabled: true,
+        mode: FecMode::Fixed,
+        max_redundancy: 0.35,
+        fixed_redundancy: 0.25,
+        window_size: 32,
+        tail_repair: true,
+        harq: true,
+        initial_loss_rate: 0.0,
+        tx_gate: Some(tx),
+        tx_v2_gate: Some(tx_v2),
+        tx_v3_gate: Some(tx_v3),
+    }));
+    let mut s_tp = TransportConfig::default();
+    s_tp.fec_config(Some(FecConfig {
+        enabled: true,
+        ..Default::default()
+    }));
+    let mut pair = Pair::default();
+    let mut c_cfg = client_config();
+    c_cfg.transport_config(Arc::new(c_tp));
+    let mut s_cfg = server_config();
+    s_cfg.transport_config(Arc::new(s_tp));
+    pair.server.set_server_config(Some(Arc::new(s_cfg)));
+    let (client_ch, server_ch) = pair.connect_with(c_cfg);
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    for _ in 0..8 {
+        pair.client_send(client_ch, s).write(&[0x42; 1024]).unwrap();
+    }
+    pair.client_send(client_ch, s).finish().unwrap();
+    pair.drive();
+
+    let c_stats = pair.client_conn_mut(client_ch).stats();
+    let s_stats = pair.server_conn_mut(server_ch).stats();
+    assert_eq!(c_stats.frame_tx.fec_v3_announce, 1);
+    assert_eq!(s_stats.frame_rx.fec_v3_announce, 1);
+    assert!(
+        s_stats.fec.tx_active,
+        "server FEC TX must activate from announce"
+    );
+}
+
+#[test]
 fn mimicry_pads_light_load_and_fec_repair_without_oversized_drops() {
     let _guard = subscribe();
     let c_gate = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -4298,6 +4349,7 @@ fn mimicry_pads_light_load_and_fec_repair_without_oversized_drops() {
         initial_loss_rate: 0.0,
         tx_gate: Some(c_gate),
         tx_v2_gate: None,
+        tx_v3_gate: None,
     }));
 
     let mut s_tp = TransportConfig::default();
@@ -4312,6 +4364,7 @@ fn mimicry_pads_light_load_and_fec_repair_without_oversized_drops() {
         initial_loss_rate: 0.0,
         tx_gate: Some(s_gate),
         tx_v2_gate: None,
+        tx_v3_gate: None,
     }));
 
     let mut pair = Pair::default();
@@ -4823,20 +4876,20 @@ fn pad_to_mtu() {
     let final_ios = pair.client_conn_mut(client_ch).stats().udp_tx.ios;
     assert_eq!(final_ios - initial_ios, 1);
 
-    assert_eq!(
+    // Small datagrams use the interactive lane, so delivery order across lanes may differ;
+    // both datagrams must still arrive intact.
+    let mut received = vec![
         pair.server_datagrams(server_ch)
             .recv()
-            .expect("datagram lost")
+            .expect("first datagram lost")
             .len(),
-        LEN_1
-    );
-    assert_eq!(
         pair.server_datagrams(server_ch)
             .recv()
-            .expect("datagram lost")
+            .expect("second datagram lost")
             .len(),
-        LEN_2
-    );
+    ];
+    received.sort_unstable();
+    assert_eq!(received, vec![LEN_2, LEN_1]);
 }
 
 /// Verify that a large application datagram is sent successfully when an ACK frame too large to fit

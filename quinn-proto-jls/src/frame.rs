@@ -138,6 +138,7 @@ frame_types! {
     FEC_REPAIR = 0x3ec1,
     FEC_FEEDBACK = 0x3ec2,
     FEC_TELEMETRY = 0x3ec3,
+    FEC_V3_ANNOUNCE = 0x3ec4,
     // DATAGRAM
 }
 
@@ -173,6 +174,7 @@ pub(crate) enum Frame {
     FecRepair(FecRepair),
     FecFeedback(FecFeedback),
     FecTelemetry(FecTelemetry),
+    FecV3Announce,
 }
 
 impl Frame {
@@ -218,6 +220,7 @@ impl Frame {
             FecRepair(_) => FrameType::FEC_REPAIR,
             FecFeedback(_) => FrameType::FEC_FEEDBACK,
             FecTelemetry(_) => FrameType::FEC_TELEMETRY,
+            FecV3Announce => FrameType::FEC_V3_ANNOUNCE,
         }
     }
 
@@ -229,6 +232,7 @@ impl Frame {
                 | Self::Close(_)
                 | Self::FecFeedback(_)
                 | Self::FecTelemetry(_)
+                | Self::FecV3Announce
         )
     }
 }
@@ -752,6 +756,7 @@ impl Iter {
                 recovered_packets: self.bytes.get_var()?,
                 suppressed_duplicates: self.bytes.get_var()?,
             }),
+            FrameType::FEC_V3_ANNOUNCE => Frame::FecV3Announce,
             _ => {
                 if let Some(s) = ty.stream() {
                     Frame::Stream(Stream {

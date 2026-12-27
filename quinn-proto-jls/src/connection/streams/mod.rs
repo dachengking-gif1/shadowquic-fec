@@ -442,6 +442,13 @@ impl PendingStreamsQueue {
         self.next.iter().chain(self.streams.iter())
     }
 
+    fn highest_priority(&self) -> Option<i32> {
+        self.next
+            .as_ref()
+            .map(|s| s.priority)
+            .or_else(|| self.streams.peek().map(|s| s.priority))
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.streams.len() + self.next.is_some() as usize

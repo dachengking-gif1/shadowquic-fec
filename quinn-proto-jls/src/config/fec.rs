@@ -24,7 +24,7 @@ pub struct FecConfig {
     pub max_redundancy: f32,
     /// Target redundancy ratio when `mode` is [`FecMode::Fixed`] (0.0..=0.50).
     pub fixed_redundancy: f32,
-    /// Maximum number of source symbols retained in the sliding encoding window (2..=24).
+    /// Maximum number of source symbols retained in the sliding encoding window (2..=32).
     pub window_size: u8,
     /// Emit a single tail-loss repair symbol when an outgoing burst drains.
     pub tail_repair: bool,
@@ -40,9 +40,12 @@ pub struct FecConfig {
     /// FEC frame on the connection.
     pub tx_gate: Option<Arc<AtomicBool>>,
     /// Optional client-side capability gate flipped to `true` only after 1-RTT
-    /// `EnableFec(2)` negotiation confirms the server supports interleaved burst
+    /// `EnableFec(2+)` negotiation confirms the server supports interleaved burst
     /// repairs and `FEC_TELEMETRY` frames.
     pub tx_v2_gate: Option<Arc<AtomicBool>>,
+    /// Optional client-side capability gate flipped to `true` only after 1-RTT
+    /// `EnableFec(3)` negotiation confirms FEC v3 (stride 3/4 + window 32).
+    pub tx_v3_gate: Option<Arc<AtomicBool>>,
 }
 
 impl Default for FecConfig {
@@ -58,6 +61,7 @@ impl Default for FecConfig {
             initial_loss_rate: 0.0,
             tx_gate: None,
             tx_v2_gate: None,
+            tx_v3_gate: None,
         }
     }
 }
@@ -70,12 +74,13 @@ impl FecConfig {
             mode: self.mode,
             max_redundancy: self.max_redundancy.clamp(0.0, 0.50),
             fixed_redundancy: self.fixed_redundancy.clamp(0.0, 0.50),
-            window_size: self.window_size.clamp(2, 24),
+            window_size: self.window_size.clamp(2, 32),
             tail_repair: self.tail_repair,
             harq: self.harq,
             initial_loss_rate: self.initial_loss_rate.clamp(0.0, 0.50),
             tx_gate: self.tx_gate.clone(),
             tx_v2_gate: self.tx_v2_gate.clone(),
+            tx_v3_gate: self.tx_v3_gate.clone(),
         }
     }
 }

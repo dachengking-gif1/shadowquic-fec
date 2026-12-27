@@ -23,6 +23,8 @@ pub const SQ_REQ_EXTENSION: u8 = 0xFF;
 pub const FEC_PROTO_V1: u8 = 1;
 /// Extended 1-RTT FEC protocol version adding interleaved burst repairs and `FEC_TELEMETRY`.
 pub const FEC_PROTO_V2: u8 = 2;
+/// FEC protocol version adding multi-level interleaving (stride 2/3/4) and window 32.
+pub const FEC_PROTO_V3: u8 = 3;
 
 #[derive(PartialEq)]
 #[repr(u8)]
@@ -65,8 +67,10 @@ pub enum ExtOpcodeConn {
     GetConnStats = 0x0,
     /// Simulated HTTP/3 SETTINGS control preface exchange
     H3SettingsPreface(Vec<u8>) = 0x1,
-    /// Negotiate 1-RTT GF(256) FEC + HARQ capability (payload is protocol version: 1 or 2)
+    /// Negotiate 1-RTT GF(256) FEC + HARQ capability (payload is protocol version: 1, 2, or 3)
     EnableFec(u8) = 0x2,
+    /// Echo diagnostic probe payload back on the same stream (used by `shadowquic diag`)
+    DiagEcho(Vec<u8>) = 0x3,
 }
 #[derive(PartialEq, SEncode, SDecode, Clone)]
 #[cfg_attr(feature = "restful-api", derive(serde::Serialize))]

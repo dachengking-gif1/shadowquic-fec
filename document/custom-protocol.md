@@ -11,7 +11,7 @@
 | 模块目录 | 职责定位 | 关键改造点 |
 | --- | --- | --- |
 | `rustls-jls/` | TLS 1.3 与 JLS（伪随机数鉴权 + SNI 伪装转发）密码学栈 | 后量子混合密钥交换 `X25519MLKEM768`、Chrome 155 TLS 扩展拟态（ML-DSA 签名算法、`trust_anchors 0xca34`、GREASE ECH / ALPS / Brotli / 扩展乱序）、双代滑动窗口 `ClientHello.random` 防重放过滤器、`Tls13ClientSessionValue` 持久化序列化（`to_persist_bytes` / `from_persist_bytes`） |
-| `quinn-proto-jls/` | QUIC 协议状态机与报文封装引擎 | Chrome `Initial` 报文特征（`1250` 字节对齐、起始包号 `1`、`QuicChaosProtector` 帧切片乱序）、服务端紧凑粘连回包（取消 `Server Initial` 零填充并与 `Handshake` 同包粘连）、早期流长度随机抖动、1-RTT GF(256) Cauchy 滑动窗口 FEC（`0x3ec0`/`0x3ec1`/`0x3ec2`）+ 突发交织编码（FEC v2 `seed` 高位标志）+ `FEC_TELEMETRY`（`0x3ec3`）双向统计同步、HARQ 反馈与 BBR 误降速抑制、交付率限速器退让（Policer Backoff）、填充后延迟 `FEC_SRC` 编码与 `MIN_PACKET_SPACE` 小包 GSO 保护 |
+| `quinn-proto-jls/` | QUIC 协议状态机与报文封装引擎 | Chrome `Initial` 报文特征（`1250` 字节对齐、起始包号 `1`、`QuicChaosProtector` 帧切片乱序）、服务端紧凑粘连回包（取消 `Server Initial` 零填充并与 `Handshake` 同包粘连）、早期流长度随机抖动、1-RTT GF(256) Cauchy 滑动窗口 FEC（`0x3ec0`/`0x3ec1`/`0x3ec2`）+ 多级交织编码（FEC v2 stride-2、FEC v3 stride 2/3/4 + 窗口 32）+ `FEC_TELEMETRY`（`0x3ec3`）与 `FEC_V3_ANNOUNCE`（`0x3ec4`）双向同步/能力宣告 + 交互相优先调度、HARQ 反馈与 BBR 误降速抑制、交付率限速器退让（Policer Backoff）、填充后延迟 `FEC_SRC` 编码与 `MIN_PACKET_SPACE` 小包 GSO 保护 |
 | `shadowquic/` | 代理协议编解码、连接池调度与入站/出站实现 | `H3SettingsPreface` 控制帧拟态、`EnableFec`（`0x02`）能力协商、`upstream_mimic` 证书链 Brotli 长度 / SCID / 传输参数校准、AES-256-GCM 持久化 0-RTT `session-cache` + 5s 握手超时兜底、按需建连与 30 秒空闲自动断开归零、平滑五元组轮换与优雅排空、512 深度 UDP 突发队列、REST `/api/v1/fec_stats` / `/api/v1/fec_history` / `/api/v1/health` 与 `/fec` 仪表盘 |
 
 ---
@@ -51,7 +51,8 @@ ShadowQUIC 运行在已完成 JLS 鉴权的 QUIC 连接之上，连接内不再�
 - **`OPCODE = 0x01`（连接级扩展 `ExtOpcodeConn`）**
   - `0x00`（`GetConnStats`）：查询对端 QUIC 丢包数、发包数、RTT 与当前路径 MTU。
   - `0x01`（`H3SettingsPreface`，**本次魔改新增**）：连接建立初期在首条双向流上交换仿真 HTTP/3 `SETTINGS` 与 QPACK 控制流序言帧（客户端发送 `23` 字节 Chrome 特征 `SETTINGS`，服务端回复 `20` 字节标准 H3 `SETTINGS`），使连接刚建立时的早期 1-RTT 帧长度和收发时序贴合真实浏览器打开网页时的 HTTP/3 控制流行为。
-  - `0x02`（`EnableFec(u8)`，**本次魔改新增**）：协商 1-RTT GF(256) FEC + HARQ 能力（载荷为协议版本号：`2` 支持突发交织修包与双向 `FEC_TELEMETRY`，`1` 为基础版兼容）。客户端优先发送 `2`，若对端返回 `NotAvailable` 则自动回退至 `1`；若对端未开启 `fec.enabled: true` 或为原版 ShadowQUIC 节点，会自动优雅降级关闭 FEC。
+  - `0x02`（`EnableFec(u8)`，**本次魔改新增**）：协商 1-RTT GF(256) FEC + HARQ 能力（载荷为协议版本号：`3` 支持多级交织 stride 2/3/4、窗口 32 与 `FEC_V3_ANNOUNCE`，`2` 支持突发交织修包与双向 `FEC_TELEMETRY`，`1` 为基础版兼容）。客户端优先发送 `3`，服务端按能力回复 `3/2/1`；若对端只支持 `2` 则自动使用 v2 上限（窗口 24、stride 2）；若对端返回 `NotAvailable` 则回退 v1；若对端未开启 `fec.enabled: true` 或为原版 ShadowQUIC 节点，会自动优雅降级关闭 FEC。
+  - `0x03`（`DiagEcho(Vec<u8>)`，**本次魔改新增**）：有界回显诊断扩展，仅由 `shadowquic diag` 使用（单请求上限 64 KiB），用于在真实隧道内测量路径丢包、RTT 和 MTU。
 - **`OPCODE = 0x02`（用户管理扩展 `ExtOpcodeUser`）**：支持在线增删用户与流量统计（仅 `admin` 前缀认证用户可调用）。
 
 ---
@@ -122,7 +123,7 @@ ShadowQUIC 依赖 JLS 在 TLS 1.3 `ClientHello.random`（32 字节）与连接 I
    - `keep-alive-interval` 默认设为 `0`（关闭），`chrome-parrot: true` 也不会注入后台心跳。
    - 程序刚启动、或者家里连续 **30 秒**没有任何真实代理流量时，QUIC 连接会自然空闲超时断开；后台回收协程随即调用 `close_endpoint()` 释放本地 UDP 端口并清空缓存槽位，此时进程持有的远程 UDP 套接字数量为 **`0`**，链路上无任何往返包。
    - 当手机或电脑再次发起请求时，依托内存或磁盘持久化缓存（可选 `session-cache`）的 TLS 1.3 Session Ticket 通过 **0-RTT** 在全新随机本地 UDP 源端口上瞬间恢复连接并携带首包业务数据发出；若因长时间闲置或服务端重启导致旧票据失效触发 `0-RTT rejected`，客户端会自动将已读取的首包业务数据无缝重放到刚握手完成的 **1-RTT** 流上，零报错、零丢字节完成恢复。
-   - **加密持久化 0-RTT 会话缓存（`session-cache`，仅客户端）**：配置路径后，使用基于凭证派生的 **AES-256-GCM** 密钥将 TLS 1.3 会话票据及温启动 RTT / 物理丢包估值（丢包估值 TTL `2` 小时）原子写入磁盘；票据出队采用 **LIFO（最新优先）**，任意路径遇到 `ZeroRttRejected` 时通过 `evict_tickets_before` 淘汰旧票据（保留 1-RTT 回退刚拿到的新票据），并对未确认 0-RTT 握手增加 **`5` 秒超时兜底**，防止服务端重启后首请求长时间卡顿。
+   - **加密持久化 0-RTT 会话缓存（`session-cache`，仅客户端）**：配置路径后，使用基于凭证派生的 **AES-256-GCM** 密钥将 TLS 1.3 会话票据及温启动 RTT / 物理丢包估值（丢包估值按空闲时间每 15 分钟减半，低于 0.1% 清零）原子写入磁盘；票据出队采用 **LIFO（最新优先）**，任意路径遇到 `ZeroRttRejected` 时通过 `evict_tickets_before` 淘汰旧票据（保留 1-RTT 回退刚拿到的新票据），并对未确认 0-RTT 握手增加 **`5` 秒超时兜底**，防止服务端重启后首请求长时间卡顿。
    - 当日志级别为默认的 `warn` 且客户端未开启本地 `restful-api` 时，自动关闭每 10 秒一次的 `GetConnStats` 控制流轮询小包，确保隧道内 100% 只有纯粹的真实业务流量。
 2. **多连接并发分流（`max-connections`）**
    支持配置多个并行槽位（如 `max-connections: 2`），新会话按轮询（Round-Robin）分配到不同槽位上，每个槽位独立绑定不同的本地 UDP 源端口，避免高并发流量集中在单一 UDP 五元组触发运营商 QoS 限速。
@@ -148,9 +149,14 @@ ShadowQUIC 依赖 JLS 在 TLS 1.3 `ClientHello.random`（32 字节）与连接 I
 1. **私有 1-RTT 帧类型（绝不出现在 Initial / Handshake / 0-RTT）**
    - `FEC_SRC = 0x3ec0`（ack-eliciting）：标记受保护的 1-RTT 源包序号（`source_id`）；
    - `FEC_REPAIR = 0x3ec1`（ack-eliciting）：携带基于 GF(256) Cauchy 系数生成的滑动窗口线性组合修复包（`base_id`、`window_len`、`seed`、`data`）；
-   - `FEC_FEEDBACK = 0x3ec2`（non-ack-eliciting）：回传 `cumulative_id`、32 位 `recovered_mask` 与 32 位 `missing_mask`。
+   - `FEC_FEEDBACK = 0x3ec2`（non-ack-eliciting）：回传 `cumulative_id`、32 位 `recovered_mask` 与 32 位 `missing_mask`；
+   - `FEC_TELEMETRY = 0x3ec3`（non-ack-eliciting，v2+）：同步对端修包/重复抑制计数；
+   - `FEC_V3_ANNOUNCE = 0x3ec4`（non-ack-eliciting，仅 v3 协商后）：客户端在 1-RTT 中宣告服务端可启用 v3 下行交织与窗口 32 解码。
 2. **编码、调度与拥塞保护**
-   - **滑动窗口与尾包保护**：`window-size` 支持 `2..=24`（默认 `16`），`tail-repair: true` 在突发队列排空时补发尾包修复帧；
+   - **滑动窗口与尾包保护**：`window-size` 支持 `2..=32`（默认 `16`；v2 对端自动钳制到 `24`，超过 24 需协商 FEC v3），`tail-repair: true` 在突发队列排空时补发尾包修复帧；
+   - **多级自适应交织（FEC v3）**：连续丢包长度 3–5 使用 stride 2，6–8 使用 stride 3，≥9 使用 stride 4；交织时窗口自动扩展到 32，并保持较长的突发记忆（64/96/128 个 ACK）以覆盖下一次突发；客户端通过 `FEC_V3_ANNOUNCE`（`0x3ec4`，非 ack-eliciting）在协商 v3 后宣告能力，使服务端下行也启用 v3；对 v2 节点始终只发送 stride 2。
+   - **交互优先调度**：1-RTT 数据面按“控制帧（ACK/FEC_FEEDBACK/控制）> 交互数据与紧急修复 > 大流数据 > 大流 FEC_REPAIR”发包；新建 TCP 流前 64 KiB 标记为交互优先级，之后降级为大流；DATAGRAM 载荷 ≤600 字节进入交互队列并在缓冲区压力下优先保留大流数据报之外的小包；大流修复包让位于交互数据，但最多跳过 2 个后续大流数据包后强制发送。
+   - **GF(256) SIMD**：nibble 查表乘法在 ARM64 上走 NEON `vqtbl1q_u8`，在 x86_64 上走运行时检测的 AVX2 `vpshufb`，并保留逐字节标量回退。
    - **自适应与固定模式**：`mode: adaptive`（默认）根据物理丢包 EWMA 动态调整冗余率，上限为 `max-redundancy`（`0.0..=0.50`，默认 `0.35`）；大流物理丢包 `>= 2%` 启动、交互/小包 QoS 分级 `>= 0.5%` 启动，低丢包期自动降为 `0%`；`mode: fixed` 使用 `fixed-redundancy`；
    - **HARQ 与 BBR 误降速抑制**：接收端原地恢复丢失源包后立即通过 `FEC_FEEDBACK` 回报；针对孤立单包位于窗口头且 `cumulative_id` 已被推进的情况，`take_feedback` 会最多回退 `16` 个 ID 保留 `recovered_mask`（同时保证后半 `16` 位完整上报活跃空洞），使发送端能及时取消对应 `STREAM` 无用重传并抑制 BBR 误降速；
    - **交付率限速器退让（Policer Backoff）与路径迁移**：检测到发包提速但交付率持平（典型 ISP/云厂商令牌桶限速）时自动温和降低大流冗余（保留交互流保护底线），并在路径迁移时重置 RTT 基线与清理超长待发修复包。
@@ -196,7 +202,7 @@ outbound:
     enabled: true                     # 本分支默认 true；对接原版节点会自动降级
     mode: adaptive                    # adaptive | fixed
     max-redundancy: 0.35              # 0.0..=0.50（默认 0.35）
-    window-size: 16                   # 2..=24（默认 16）
+    window-size: 16                   # 2..=32（默认 16；>24 需要 FEC v3）
     tail-repair: true
     harq: true
 
@@ -226,7 +232,7 @@ inbound:
     enabled: true                     # 本分支默认 true；对接原版节点会自动降级
     mode: adaptive                    # adaptive | fixed
     max-redundancy: 0.35              # 0.0..=0.50（默认 0.35）
-    window-size: 16                   # 2..=24（默认 16）
+    window-size: 16                   # 2..=32（默认 16；>24 需要 FEC v3）
     tail-repair: true
     harq: true
 

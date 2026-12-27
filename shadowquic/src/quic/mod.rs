@@ -1,10 +1,21 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use crate::{Stoppable, error::SResult, msgs::squic::ConnStats, utils::socket_opt::SocketFactory};
 use async_trait::async_trait;
 use bytes::Bytes;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
+
+/// Stream priorities used by the proxy to separate interactive and bulk traffic.
+pub const STREAM_PRIORITY_INTERACTIVE: i32 = 10;
+pub const STREAM_PRIORITY_BULK: i32 = -10;
+/// New proxied streams stay interactive until they have sent this many bytes.
+pub const INTERACTIVE_STREAM_DEMOTE_BYTES: u64 = 64 * 1024;
 
 // 4 times larger than quinn default value
 // Better decrease the size for portable device
@@ -64,8 +75,69 @@ pub trait QuicConnection: Send + Sync + Clone + 'static {
     fn register_fec_observer(&self) -> Option<crate::observe::fec::FecConnGuard> {
         None
     }
+    /// Set the QUIC stream priority for an outgoing stream. Backends without stream
+    /// priority support keep the default behavior.
+    fn set_send_priority(&self, _stream: &Self::SendStream, _priority: i32) {}
     async fn wait_0rtt_accepted(&self) -> Result<(), QuicErrorRepr> {
         Ok(())
+    }
+}
+
+/// AsyncWrite wrapper that marks new proxied streams interactive, then demotes
+/// long-lived bulk streams once they exceed [`INTERACTIVE_STREAM_DEMOTE_BYTES`].
+pub struct PrioritySendStream<C: QuicConnection> {
+    conn: C,
+    stream: C::SendStream,
+    sent: u64,
+    demoted: bool,
+}
+
+impl<C: QuicConnection> Unpin for PrioritySendStream<C> {}
+
+impl<C: QuicConnection> PrioritySendStream<C> {
+    pub fn new(conn: C, stream: C::SendStream) -> Self {
+        conn.set_send_priority(&stream, STREAM_PRIORITY_INTERACTIVE);
+        Self {
+            conn,
+            stream,
+            sent: 0,
+            demoted: false,
+        }
+    }
+}
+
+impl<C: QuicConnection> AsyncWrite for PrioritySendStream<C> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, std::io::Error>> {
+        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &result
+            && *n > 0
+        {
+            self.sent = self.sent.saturating_add(*n as u64);
+            if !self.demoted && self.sent >= INTERACTIVE_STREAM_DEMOTE_BYTES {
+                self.conn
+                    .set_send_priority(&self.stream, STREAM_PRIORITY_BULK);
+                self.demoted = true;
+            }
+        }
+        result
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 

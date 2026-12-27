@@ -94,6 +94,8 @@ mod timer;
 use crate::congestion::Controller;
 use timer::{Timer, TimerTable};
 
+const INTERACTIVE_STREAM_PRIORITY_THRESHOLD: i32 = 1;
+
 /// Protocol state and logic for a single QUIC connection
 ///
 /// Objects of this type receive [`ConnectionEvent`]s and emit [`EndpointEvent`]s and application
@@ -959,7 +961,7 @@ impl Connection {
                     && !can_send.acks
                     && can_send.other
                     && (buf_capacity - builder.datagram_start) == self.path.current_mtu() as usize
-                    && self.datagrams.outgoing.is_empty()),
+                    && !self.datagrams.any_outgoing()),
                 "SendableFrames was {can_send:?}, but only ACKs have been written"
             );
             pad_datagram |= sent.requires_padding;
@@ -3082,6 +3084,7 @@ impl Connection {
                         | Frame::FecRepair(_)
                         | Frame::FecFeedback(_)
                         | Frame::FecTelemetry(_)
+                        | Frame::FecV3Announce
                 )
             {
                 return Err(TransportError::PROTOCOL_VIOLATION(
@@ -3385,6 +3388,14 @@ impl Connection {
                     }
                     self.fec.on_telemetry_received(t);
                 }
+                Frame::FecV3Announce => {
+                    if !self.fec.rx_enabled() {
+                        return Err(TransportError::FRAME_ENCODING_ERROR(
+                            "unexpected FEC_V3_ANNOUNCE frame",
+                        ));
+                    }
+                    self.fec.on_v3_announce_received();
+                }
             }
         }
 
@@ -3548,6 +3559,10 @@ impl Connection {
         } else {
             0
         };
+        // Snapshot data priority lanes before borrowing `space` mutably.
+        let interactive_data_pending =
+            space_id == SpaceId::Data && self.interactive_data_pending(max_size);
+        let bulk_data_pending = space_id == SpaceId::Data && self.bulk_data_pending(max_size);
         let space = &mut self.spaces[space_id];
         space.pending_acks.maybe_ack_non_eliciting();
 
@@ -3574,6 +3589,18 @@ impl Connection {
             fb.encode(buf);
             sent.fec_feedback = true;
             self.stats.frame_tx.fec_feedback += 1;
+        }
+
+        // FEC_V3_ANNOUNCE (non-ack-eliciting client capability signal after EnableFec(3))
+        if space_id == SpaceId::Data
+            && !is_0rtt
+            && !is_gso_continuation
+            && buf.len() + 3 <= max_size
+            && self.fec.take_v3_announce()
+        {
+            buf.write(frame::FrameType::FEC_V3_ANNOUNCE);
+            sent.non_retransmits = true;
+            self.stats.frame_tx.fec_v3_announce += 1;
         }
 
         // FEC_TELEMETRY (non-ack-eliciting bidirectional stats sync, piggybacked only)
@@ -3778,32 +3805,55 @@ impl Connection {
             self.stats.frame_tx.retire_connection_id += 1;
         }
 
-        // Emit queued FEC_REPAIR in its own 1-RTT packet (never recursively FEC-encoded
-        // and never mixed mid-batch into a FEC_SRC GSO batch).
+        // 1-RTT data-plane priority layering:
+        //   control frames (ACK/FEC_FEEDBACK) > interactive repairs/data >
+        //   bulk source data > proactive bulk FEC_REPAIR.
+        // Urgent repairs (interactive or HARQ-triggered) go ahead of data; proactive
+        // bulk repairs yield to interactive traffic and are forced out after a bounded
+        // number of bulk data packets so repair coverage is preserved.
         if space_id == SpaceId::Data && !is_0rtt {
             self.fec.drop_oversized_repairs(full_mtu_frame_space);
-            if !is_gso_continuation
-                && self.fec.has_pending_repair()
-                && self
+            if !is_gso_continuation {
+                let urgent_fits = self
                     .fec
-                    .peek_repair_encoded_size()
-                    .is_some_and(|sz| buf.len() + sz <= max_size)
-                && let Some(repair) = self.fec.pop_repair()
-            {
-                repair.encode(buf);
-                if self.config.chrome_parrot || self.config.early_data_jitter {
-                    let cur_frame_len = buf.len().saturating_sub(pre_payload_len);
-                    let max_frame_len = max_size.saturating_sub(pre_payload_len);
-                    let target_len =
-                        shaped_1rtt_frame_target(cur_frame_len, max_frame_len, true, &mut self.rng);
-                    if target_len > cur_frame_len {
-                        buf.resize(pre_payload_len + target_len, 0);
+                    .peek_urgent_repair_encoded_size()
+                    .is_some_and(|sz| buf.len() + sz <= max_size);
+                let repair = if urgent_fits {
+                    self.fec.pop_urgent_repair()
+                } else {
+                    let bulk_pending = !interactive_data_pending && bulk_data_pending;
+                    if !interactive_data_pending
+                        && self
+                            .fec
+                            .peek_bulk_repair_encoded_size()
+                            .is_some_and(|sz| buf.len() + sz <= max_size)
+                        && self.fec.bulk_repair_due(bulk_pending)
+                    {
+                        self.fec.pop_bulk_repair()
+                    } else {
+                        None
                     }
+                };
+                if let Some(repair) = repair {
+                    repair.encode(buf);
+                    if self.config.chrome_parrot || self.config.early_data_jitter {
+                        let cur_frame_len = buf.len().saturating_sub(pre_payload_len);
+                        let max_frame_len = max_size.saturating_sub(pre_payload_len);
+                        let target_len = shaped_1rtt_frame_target(
+                            cur_frame_len,
+                            max_frame_len,
+                            true,
+                            &mut self.rng,
+                        );
+                        if target_len > cur_frame_len {
+                            buf.resize(pre_payload_len + target_len, 0);
+                        }
+                    }
+                    sent.non_retransmits = true;
+                    sent.fec_repair = true;
+                    self.stats.frame_tx.fec_repair += 1;
+                    return sent;
                 }
-                sent.non_retransmits = true;
-                sent.fec_repair = true;
-                self.stats.frame_tx.fec_repair += 1;
-                return sent;
             }
         }
 
@@ -3852,7 +3902,7 @@ impl Connection {
             && sent.largest_acked.is_none()
             && self.next_bundled_ack_time.is_some_and(|time| time <= now)
             && space.pending_acks.can_send_with_other_frames()
-            && (!self.datagrams.outgoing.is_empty() || self.streams.can_send_stream_data())
+            && (self.datagrams.any_outgoing() || self.streams.can_send_stream_data())
         {
             Self::try_populate_acks(
                 now,
@@ -3891,10 +3941,14 @@ impl Connection {
             fec_src_state = Some((sid, pre_fec_src, after_fec_src));
         }
 
-        // DATAGRAM
+        // Choose the packet lane once so FEC redundancy, tail repair and FEC_REPAIR
+        // priority all agree on whether this is an interactive or bulk packet.
+        let interactive_data = space_id == SpaceId::Data && interactive_data_pending;
+
+        // DATAGRAM (interactive queue during an interactive packet, bulk queue otherwise)
         let mut sent_datagrams = false;
         while buf.len() + Datagram::SIZE_BOUND < data_max_size && space_id == SpaceId::Data {
-            match self.datagrams.write(buf, data_max_size) {
+            match self.datagrams.write(buf, data_max_size, interactive_data) {
                 true => {
                     sent_datagrams = true;
                     sent.non_retransmits = true;
@@ -3908,19 +3962,27 @@ impl Connection {
             self.datagrams.send_blocked = false;
         }
 
-        // STREAM
+        // STREAM: interactive packets only carry high-priority streams; bulk packets
+        // may drain everything else in priority order.
         if space_id == SpaceId::Data {
-            sent.stream_frames =
+            sent.stream_frames = if interactive_data {
+                self.streams.write_stream_frames_with_min_priority(
+                    buf,
+                    data_max_size,
+                    self.config.send_fairness,
+                    Some(INTERACTIVE_STREAM_PRIORITY_THRESHOLD),
+                )
+            } else {
                 self.streams
-                    .write_stream_frames(buf, data_max_size, self.config.send_fairness);
+                    .write_stream_frames(buf, data_max_size, self.config.send_fairness)
+            };
             self.stats.frame_tx.stream += sent.stream_frames.len() as u64;
 
             let more_data_pending =
-                self.streams.can_send_stream_data() || !self.datagrams.outgoing.is_empty();
+                self.streams.can_send_stream_data() || self.datagrams.any_outgoing();
             if let Some((sid, pre_fec_src, after_fec_src)) = fec_src_state {
                 if buf.len() > after_fec_src {
-                    let payload_len = buf.len() - after_fec_src;
-                    let is_interactive = sent_datagrams || payload_len <= 256;
+                    let is_interactive = interactive_data;
                     let enqueue_tail = !more_data_pending;
                     if (self.config.chrome_parrot || self.config.early_data_jitter) && enqueue_tail
                     {
@@ -3940,6 +4002,9 @@ impl Connection {
                     sent.fec_src_deferred =
                         Some((sid, after_fec_src, is_interactive, enqueue_tail));
                     self.stats.frame_tx.fec_src += 1;
+                    if !interactive_data {
+                        self.fec.note_bulk_data_packet_sent();
+                    }
                     return sent;
                 }
                 buf.truncate(pre_fec_src);
@@ -3967,6 +4032,9 @@ impl Connection {
                         buf.resize(buf.len() + pad_len, 0);
                     }
                 }
+            }
+            if !interactive_data && (sent_datagrams || !sent.stream_frames.is_empty()) {
+                self.fec.note_bulk_data_packet_sent();
             }
         }
 
@@ -4472,6 +4540,21 @@ impl Connection {
         self.path.current_mtu()
     }
 
+    /// Whether interactive data (high-priority stream data or small datagrams) is ready.
+    fn interactive_data_pending(&self, frame_space: usize) -> bool {
+        self.streams
+            .can_send_stream_data_at_least(INTERACTIVE_STREAM_PRIORITY_THRESHOLD)
+            || self
+                .datagrams
+                .outgoing_interactive
+                .can_send_1rtt(frame_space)
+    }
+
+    /// Whether any data is ready for a bulk packet (bulk datagrams or any stream data).
+    fn bulk_data_pending(&self, frame_space: usize) -> bool {
+        self.streams.can_send_stream_data() || self.datagrams.outgoing.can_send_1rtt(frame_space)
+    }
+
     /// Whether we have 1-RTT data to send
     ///
     /// See also `self.space(SpaceId::Data).can_send()`
@@ -4483,8 +4566,9 @@ impl Connection {
                 .as_ref()
                 .is_some_and(|(_, x)| x.challenge_pending)
             || !self.path_responses.is_empty()
-            || self.datagrams.outgoing.can_send_1rtt(max_size)
+            || self.datagrams.has_sendable(max_size)
             || self.fec.can_send_repair(max_size)
+            || self.fec.has_pending_v3_announce()
     }
 
     fn process_recovered_fec_payload(

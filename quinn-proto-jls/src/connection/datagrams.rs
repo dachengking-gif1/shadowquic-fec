@@ -36,10 +36,11 @@ impl Datagrams<'_> {
         if data.len() > Ord::min(max, send_buffer_size) {
             return Err(SendDatagramError::TooLarge);
         }
+        let interactive = data.len() <= INTERACTIVE_DATAGRAM_MAX_LEN;
         if drop {
             self.conn
                 .datagrams
-                .make_space_for(data.len(), send_buffer_size);
+                .make_space_for_priority(data.len(), send_buffer_size, interactive);
         } else if !self
             .conn
             .datagrams
@@ -48,7 +49,7 @@ impl Datagrams<'_> {
             self.conn.datagrams.send_blocked = true;
             return Err(SendDatagramError::Blocked(data));
         }
-        self.conn.datagrams.outgoing.push_back(Datagram { data });
+        self.conn.datagrams.push_outgoing(data, interactive);
         Ok(())
     }
 
@@ -105,19 +106,77 @@ impl Datagrams<'_> {
         self.conn
             .config
             .datagram_send_buffer_size
-            .saturating_sub(self.conn.datagrams.outgoing.payload_bytes)
+            .saturating_sub(self.conn.datagrams.outgoing_payload_bytes())
             .saturating_sub(size_of::<Datagram>())
     }
 }
 
+/// Datagrams at or below this size (including proxy headers) are scheduled in the
+/// interactive lane: DNS queries, game/voice packets and small control payloads.
+pub(super) const INTERACTIVE_DATAGRAM_MAX_LEN: usize = 600;
+
 #[derive(Default)]
 pub(super) struct DatagramState {
     pub(super) incoming: DatagramBuffer,
+    /// Bulk datagrams (large UDP payloads), scheduled after interactive traffic.
     pub(super) outgoing: DatagramBuffer,
+    /// Small interactive datagrams, scheduled ahead of bulk traffic.
+    pub(super) outgoing_interactive: DatagramBuffer,
     pub(super) send_blocked: bool,
 }
 
 impl DatagramState {
+    pub(super) fn any_outgoing(&self) -> bool {
+        !self.outgoing.is_empty() || !self.outgoing_interactive.is_empty()
+    }
+
+    pub(super) fn outgoing_payload_bytes(&self) -> usize {
+        self.outgoing
+            .payload_bytes
+            .saturating_add(self.outgoing_interactive.payload_bytes)
+    }
+
+    pub(super) fn memory_used(&self) -> usize {
+        self.outgoing
+            .memory_used()
+            .saturating_add(self.outgoing_interactive.memory_used())
+    }
+
+    pub(super) fn has_sendable(&self, max_size: usize) -> bool {
+        self.outgoing_interactive.can_send_1rtt(max_size) || self.outgoing.can_send_1rtt(max_size)
+    }
+
+    fn push_outgoing(&mut self, data: Bytes, interactive: bool) {
+        let datagram = Datagram { data };
+        if interactive {
+            self.outgoing_interactive.push_back(datagram);
+        } else {
+            self.outgoing.push_back(datagram);
+        }
+    }
+
+    pub(super) fn write(&mut self, buf: &mut Vec<u8>, max_size: usize, interactive: bool) -> bool {
+        let lane = if interactive {
+            &mut self.outgoing_interactive
+        } else {
+            &mut self.outgoing
+        };
+        let Some(datagram) = lane.pop_front() else {
+            return false;
+        };
+
+        if buf.len() + datagram.size(true) > max_size {
+            // Future work: we could be more clever about cramming small datagrams into
+            // mostly-full packets when a larger one is queued first
+            lane.push_front(datagram);
+            return false;
+        }
+
+        trace!(len = datagram.data.len(), "DATAGRAM");
+        datagram.encode(true, buf);
+        true
+    }
+
     pub(super) fn received(
         &mut self,
         datagram: Datagram,
@@ -150,17 +209,39 @@ impl DatagramState {
         Ok(was_empty)
     }
 
+    #[cfg(test)]
     fn make_space_for(&mut self, datagram_len: usize, send_buffer_size: usize) {
+        self.make_space_for_priority(datagram_len, send_buffer_size, false);
+    }
+
+    fn make_space_for_priority(
+        &mut self,
+        datagram_len: usize,
+        send_buffer_size: usize,
+        interactive: bool,
+    ) {
+        // Always evict bulk datagrams first; interactive datagrams only lose data when
+        // the interactive lane alone cannot satisfy the new datagram.
         while !self.has_send_buffer_space(datagram_len, send_buffer_size) {
-            let Some(prev) = self.outgoing.pop_front() else {
+            let popped = if !self.outgoing.is_empty() {
+                self.outgoing.pop_front()
+            } else if !self.outgoing_interactive.is_empty() {
+                self.outgoing_interactive.pop_front()
+            } else {
+                None
+            };
+            let Some(prev) = popped else {
                 break;
             };
-            trace!(len = prev.data.len(), "dropping outgoing datagram");
+            trace!(
+                len = prev.data.len(),
+                interactive, "dropping outgoing datagram"
+            );
         }
     }
 
     fn has_send_buffer_space(&self, datagram_len: usize, send_buffer_size: usize) -> bool {
-        let Some(total) = self.outgoing.memory_used().checked_add(datagram_len) else {
+        let Some(total) = self.memory_used().checked_add(datagram_len) else {
             return false;
         };
 
@@ -175,41 +256,23 @@ impl DatagramState {
     /// queued but can't send it.
     pub(super) fn drop_oversized(&mut self, max_payload: usize) -> bool {
         let mut dropped_any = false;
-        self.outgoing.queue.retain(|datagram| {
-            let result = datagram.data.len() <= max_payload;
-            if !result {
-                trace!(
-                    "dropping {} byte datagram violating {} byte limit",
-                    datagram.data.len(),
-                    max_payload
-                );
-                self.outgoing.payload_bytes -= datagram.data.len();
-                dropped_any = true;
-            }
-            result
-        });
-        dropped_any
-    }
-
-    /// Attempt to write a datagram frame into `buf`, consuming it from `self.outgoing`
-    ///
-    /// Returns whether a frame was written. At most `max_size` bytes will be written, including
-    /// framing.
-    pub(super) fn write(&mut self, buf: &mut Vec<u8>, max_size: usize) -> bool {
-        let Some(datagram) = self.outgoing.pop_front() else {
-            return false;
-        };
-
-        if buf.len() + datagram.size(true) > max_size {
-            // Future work: we could be more clever about cramming small datagrams into
-            // mostly-full packets when a larger one is queued first
-            self.outgoing.push_front(datagram);
-            return false;
+        for buffer in [&mut self.outgoing, &mut self.outgoing_interactive] {
+            let before = buffer.queue.len();
+            buffer.queue.retain(|datagram| {
+                let result = datagram.data.len() <= max_payload;
+                if !result {
+                    trace!(
+                        "dropping {} byte datagram violating {} byte limit",
+                        datagram.data.len(),
+                        max_payload
+                    );
+                    buffer.payload_bytes -= datagram.data.len();
+                }
+                result
+            });
+            dropped_any |= buffer.queue.len() != before;
         }
-
-        trace!(len = datagram.data.len(), "DATAGRAM");
-        datagram.encode(true, buf);
-        true
+        dropped_any
     }
 
     pub(super) fn recv(&mut self) -> Option<Bytes> {
@@ -321,6 +384,41 @@ mod tests {
         assert_eq!(state.outgoing.queue.len(), 1);
         assert_eq!(state.outgoing.queue[0].data.len(), 10);
         assert_eq!(state.outgoing.payload_bytes, 10);
+    }
+
+    #[test]
+    fn interactive_lane_evicts_bulk_first_under_pressure() {
+        let mut state = DatagramState::default();
+        let meta = size_of::<Datagram>();
+        // Capacity for three datagrams + metadata, then push two bulk and one small.
+        let capacity = 1_500 + 3 * meta;
+        state.push_outgoing(Bytes::from(vec![1u8; 800]), false);
+        state.push_outgoing(Bytes::from(vec![2u8; 40]), true);
+        state.push_outgoing(Bytes::from(vec![3u8; 800]), false);
+
+        // A new interactive datagram forces out the oldest bulk datagram, keeping interactive.
+        state.make_space_for_priority(100, capacity, true);
+        assert_eq!(state.outgoing.queue.len(), 1);
+        assert_eq!(state.outgoing.payload_bytes, 800);
+        assert_eq!(state.outgoing_interactive.queue.len(), 1);
+        assert_eq!(state.outgoing_interactive.payload_bytes, 40);
+    }
+
+    #[test]
+    fn datagram_write_drains_only_selected_priority_lane() {
+        let mut state = DatagramState::default();
+        state.push_outgoing(Bytes::from(vec![1u8; 1200]), false);
+        state.push_outgoing(Bytes::from(vec![2u8; 60]), true);
+
+        let mut buf = Vec::new();
+        assert!(state.write(&mut buf, 2000, true));
+        assert!(state.outgoing_interactive.is_empty());
+        assert_eq!(state.outgoing.queue.len(), 1, "bulk lane untouched");
+
+        buf.clear();
+        assert!(!state.write(&mut buf, 2000, true));
+        assert!(state.write(&mut buf, 2000, false));
+        assert!(state.outgoing.is_empty());
     }
 }
 

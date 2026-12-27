@@ -49,6 +49,7 @@ static MALLOC_CONF: Option<&'static std::ffi::c_char> =
 #[cfg(feature = "restful-api")]
 pub mod api;
 pub mod config;
+pub mod diag;
 pub mod direct;
 pub mod dns;
 mod drop_outbound;

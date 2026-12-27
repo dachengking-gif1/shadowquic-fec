@@ -21,6 +21,7 @@ use crate::{
     sunnyquic::{inbound::SunnyQuicServer, outbound::SunnyQuicClient},
 };
 
+mod profile;
 mod selector;
 mod serde_utils;
 use crate::dns::ResolverManager;
@@ -31,6 +32,7 @@ pub use crate::dns::config::{
 };
 #[cfg(all(feature = "tproxy", target_os = "linux"))]
 use crate::tproxy::inbound::TproxyServer;
+pub use profile::Profile;
 #[cfg(all(
     feature = "tun",
     any(
@@ -104,6 +106,9 @@ pub use router_database::{CountryDbCfg, GeositeDbCfg, RouterDBKind, RouterDataba
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Config {
+    /// Optional one-line strategy preset. Explicit endpoint fields override the profile.
+    #[serde(default)]
+    pub profile: Option<Profile>,
     /// Listeners to run concurrently. Tags must be nonempty and must not
     /// collide with DNS or outbound tags.
     #[serde(alias = "inbound", deserialize_with = "deserialize_inbounds")]
@@ -215,6 +220,13 @@ pub fn default_ui_download_url() -> String {
     "https://github.com/spongebob888/squirrelboard/releases/download/v0.1.3/index.html".into()
 }
 impl Config {
+    /// Parse a YAML config after applying the top-level `profile` preset to fields
+    /// that the user did not set explicitly.
+    pub fn from_yaml_str(content: &str) -> Result<Self, String> {
+        let content = profile::apply_profile_to_yaml(content);
+        serde_saphyr::from_str(&content).map_err(|error| error.to_string())
+    }
+
     /// Explicit outbounds come first, followed by automatically registered DNS services.
     fn outbound_tags(&self) -> impl Iterator<Item = &str> {
         let tags = self.outbounds.iter().map(OutboundCfg::tag);

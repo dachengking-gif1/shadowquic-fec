@@ -8,9 +8,9 @@
 
 ### 相对原版的主要新增与改进
 
-1. **1-RTT GF(256) 自适应前向纠错（FEC v2）与 HARQ**
+1. **1-RTT GF(256) 自适应前向纠错（FEC v2/v3）与 HARQ**
    - Cauchy 滑动窗口喷泉码原地修包、尾包保护（`tail-repair`）、交互/大流 QoS 分级调度；
-   - 突发丢包奇偶交织编码（连续 3 包丢失或 `missing_mask` 触发 stride-2 交织 + 窗口自适应扩展至 24，抗连续 6–8 包突发黑洞），通过 `EnableFec(2)` 自动协商并回退兼容 `v1` 节点；
+   - 突发丢包自适应交织编码（连续 3 包丢失或 `missing_mask` 触发，FEC v3 按突发长度自动提升 stride 2/3/4、窗口扩至 32，抗连续 12+ 包突发黑洞；FEC v2 保持 stride-2 + 窗口 24 兼容），通过 `EnableFec(3)` 自动协商并回退兼容 `v2`/`v1` 节点；
    - HARQ 早停与重传取消（含单包窗口头恢复反馈修复）、FEC 感知 BBR 误降速抑制、交付率限速器识别退让（Policer Backoff）；
    - 通过协议协商自动启用，与原版客户端/服务端保持向后兼容。
 2. **双栈 / 多地址主备切换与健康路由（`extra-addrs` + `multi-addr-mode`）**
@@ -22,12 +22,29 @@
    - 异常恢复负载降级为告警跳过，避免单个异常帧拖断整条连接。
 4. **AES-256-GCM 持久化 0-RTT 会话缓存（`session-cache`）**
    - 跨客户端重启持久化加密的 TLS 1.3 会话票据及温启动 RTT / 丢包估值；
-   - LIFO 最新票据优先、失效票据自动淘汰，并为未确认 0-RTT 握手提供 5s 超时兜底。
+   - LIFO 最新票据优先、失效票据自动淘汰，并为未确认 0-RTT 握手提供 5s 超时兜底；
+   - 缓存的物理丢包估值按空闲时间指数衰减（每 15 分钟减半），避免昨晚高峰丢包长时间污染重连后的前几秒。
 5. **协议隐蔽性与伪装增强**
    - Chrome PQ 指纹、全流程 1-RTT 包长拟态（`FEC_REPAIR` 大包向满 MTU/宽区间对齐消除双峰分布、轻载/尾包按 `[128, 256, 384, 512, 768, 1024, 1200] + 0..23B` 分桶填充，大流 GSO 零额外开销）、连接轮换等（详见 [document/custom-protocol.md](./document/custom-protocol.md)）。
 6. **双向 FEC 遥测同步、BBR 带宽估算与监控页**
    - 新增私有 1-RTT 帧 `FEC_TELEMETRY`（`0x3ec3`，非 ack-eliciting）双向同步对端 `recovered_packets` / `suppressed_duplicates`；
+   - 新增私有 1-RTT 帧 `FEC_V3_ANNOUNCE`（`0x3ec4`，非 ack-eliciting）在 `EnableFec(3)` 协商后启用服务端 v3 发送能力；
    - `GET /api/v1/fec_stats`、`GET /api/v1/fec_history`（24h 分钟级 1440 点环形缓存）新增对端修包、突发交织计数及 BBR 估算带宽（`total_bbr_bandwidth_bps` / `max_bbr_bandwidth_bps` / `min_rtt_ms`），内置 `GET /fec` 与 Squirrelboard 插件同步展示。
+7. **交互优先调度与 GF(256) SIMD 加速**
+   - 1-RTT 发包按“控制帧 > 交互数据/紧急修复 > 大流数据 > 大流 FEC_REPAIR”分层；新建流前 64 KiB 为交互优先级，小 UDP 数据报（≤600 字节）进入交互队列，大流修复包按有限跳过量穿插发送；
+   - GF(256) nibble 查表乘法在 ARM64 上使用 NEON `vqtbl1q_u8`，在 x86_64 上使用运行时检测的 AVX2 `vpshufb`，标量路径保留为回退。
+
+### 策略预设与体检命令
+
+配置顶部可设置 `profile: balanced | speed | stealth`，仅填充 YAML 中**未显式填写**的 ShadowQUIC 字段（显式值始终优先）：`balanced` 为默认均衡策略，`speed` 降低 FEC 冗余并延长连接轮换间隔，`stealth` 使用 24 窗口并缩短轮换间隔至 900 秒。
+
+```bash
+shadowquic -c client.yaml diag                 # 握手/路径探测并输出推荐 YAML 片段
+shadowquic -c client.yaml diag --no-active     # 只做被动配置检查
+shadowquic -c client.yaml diag --probe-kib 256 # 控制每个候选地址的回显探测流量
+```
+
+`diag` 会对解析出的 IPv4/IPv6 候选地址逐个建立 ShadowQUIC 连接，协商 FEC 版本，通过私有 `DiagEcho` 控制扩展做有界回显探测（服务端需为同版本），输出 RTT、路径 MTU、丢包率、BBR 估计与主备建议；旧服务端不支持回显时会标注并仍输出握手与配置诊断。
 
 ### 默认开启说明 & 最小配置示例
 
@@ -43,7 +60,7 @@ fec:
   enabled: true
   mode: adaptive          # adaptive | fixed
   max-redundancy: 0.35    # 0.0..=0.50 (default 0.35)
-  window-size: 16         # 2..=24 (default 16)
+  window-size: 16         # 2..=32 (default 16; >24 requires FEC v3)
   tail-repair: true
   harq: true
 ```

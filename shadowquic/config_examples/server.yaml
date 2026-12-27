@@ -1,3 +1,4 @@
+# profile: balanced # optional preset: balanced | speed | stealth
 inbounds:
   - tag: shadowquic-inbound
     type: shadowquic
@@ -19,7 +20,7 @@ inbounds:
       enabled: true
       mode: adaptive # adaptive | fixed
       max-redundancy: 0.35 # 0.0..=0.50 (default 0.35)
-      window-size: 16 # 2..=24 (default 16)
+      window-size: 16 # 2..=32 (default 16; >24 requires negotiated FEC v3)
       tail-repair: true # emit repair symbol when outgoing burst drains (default true)
       harq: true # incremental HARQ feedback and retransmit cancellation (default true)
 outbounds:

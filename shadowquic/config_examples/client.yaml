@@ -1,3 +1,6 @@
+# Optional one-line strategy preset for ShadowQUIC endpoints: balanced | speed | stealth.
+# Presets only fill fields not explicitly set below.
+# profile: balanced
 inbounds:
   - tag: socks-inbound
     type: socks
@@ -25,7 +28,7 @@ outbounds:
       enabled: true
       mode: adaptive # adaptive | fixed
       max-redundancy: 0.35 # 0.0..=0.50 (default 0.35)
-      window-size: 16 # 2..=24 (default 16)
+      window-size: 16 # 2..=32 (default 16; >24 requires negotiated FEC v3)
       tail-repair: true # emit repair symbol when outgoing burst drains (default true)
       harq: true # incremental HARQ feedback and retransmit cancellation (default true)
     gso: true # Enable Quinn Generic Segmentation Offload (GSO)

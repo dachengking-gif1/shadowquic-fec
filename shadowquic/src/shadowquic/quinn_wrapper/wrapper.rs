@@ -181,6 +181,9 @@ impl QuicConnection for Connection {
     fn register_fec_observer(&self) -> Option<crate::observe::fec::FecConnGuard> {
         Some(crate::observe::fec::register_connection(self.clone()))
     }
+    fn set_send_priority(&self, stream: &quinn::SendStream, priority: i32) {
+        let _ = stream.set_priority(priority);
+    }
     async fn wait_0rtt_accepted(&self) -> Result<(), QuicErrorRepr> {
         self.authenticated().await?;
         Ok(())
@@ -337,6 +340,7 @@ pub fn gen_client_transport_config(
     cached_rtt_us: Arc<AtomicU64>,
     fec_tx_gate: Arc<AtomicBool>,
     fec_v2_gate: Arc<AtomicBool>,
+    fec_v3_gate: Arc<AtomicBool>,
     initial_loss_rate: f32,
 ) -> TransportConfig {
     let mut tp_cfg = TransportConfig::default();
@@ -424,6 +428,7 @@ pub fn gen_client_transport_config(
     tp_cfg.fec_config(cfg.fec.to_quinn_fec_config_with_gates(
         Some(fec_tx_gate),
         Some(fec_v2_gate),
+        Some(fec_v3_gate),
         initial_loss_rate,
     ));
 
@@ -568,6 +573,7 @@ pub fn gen_client_cfg_with_store(
         cfg,
         cached_rtt_us,
         fec_tx_gate,
+        Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
         restored_loss_ppm as f32 / 1_000_000.0,
     );
@@ -997,7 +1003,6 @@ fn gen_server_config(
     tp_cfg.datagram_send_buffer_size(MAX_DATAGRAM_WINDOW.try_into().unwrap());
     tp_cfg.datagram_receive_buffer_size(Some(MAX_DATAGRAM_WINDOW as usize));
     tp_cfg.fec_config(cfg.fec.to_quinn_fec_config(None));
-
     config.transport_config(Arc::new(tp_cfg));
     config
 }
