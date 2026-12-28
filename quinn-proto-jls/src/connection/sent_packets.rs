@@ -232,6 +232,7 @@ mod tests {
             retransmits: Default::default(),
             stream_frames: Default::default(),
             fec_source_id: None,
+            fec_repair: false,
         }
     }
 

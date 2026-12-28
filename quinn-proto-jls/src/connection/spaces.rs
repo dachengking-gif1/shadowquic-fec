@@ -311,6 +311,8 @@ pub(super) struct SentPacket {
     pub(super) stream_frames: frame::StreamMetaVec,
     /// FEC source symbol ID assigned to this packet, if any.
     pub(super) fec_source_id: Option<u64>,
+    /// Whether this packet contains a `FEC_REPAIR` frame.
+    pub(super) fec_repair: bool,
 }
 
 /// Represents one or more packets that are deemed lost.

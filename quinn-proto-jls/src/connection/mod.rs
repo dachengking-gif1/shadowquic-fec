@@ -1781,6 +1781,7 @@ impl Connection {
                 u64::from(info.size),
                 self.path.rtt.get(),
                 self.path.rtt.min(),
+                info.fec_repair,
             );
         }
     }
@@ -1950,6 +1951,7 @@ impl Connection {
                         u64::from(info.size),
                         self.path.rtt.get(),
                         self.path.rtt.min(),
+                        info.fec_repair,
                     );
                 }
                 if fec_recovered {
@@ -3812,6 +3814,7 @@ impl Connection {
         // bulk repairs yield to interactive traffic and are forced out after a bounded
         // number of bulk data packets so repair coverage is preserved.
         if space_id == SpaceId::Data && !is_0rtt {
+            self.fec.set_frame_space(full_mtu_frame_space);
             self.fec.drop_oversized_repairs(full_mtu_frame_space);
             if !is_gso_continuation {
                 let urgent_fits = self
@@ -3915,30 +3918,33 @@ impl Connection {
             );
         }
 
-        let fec_cap_abs = pre_payload_len
-            .saturating_add(full_mtu_frame_space.saturating_sub(fec::FEC_REPAIR_OVERHEAD));
-        let data_max_size = if fec_wrap && fec_cap_abs > buf.len() + 16 {
-            max_size.min(fec_cap_abs)
+        let source_raw_budget = if fec_wrap {
+            fec::max_source_raw_len(full_mtu_frame_space)
         } else {
-            max_size
+            0
         };
-
+        let mut data_max_size = max_size;
         let mut fec_src_state: Option<(u64, usize, usize)> = None;
-        if fec_wrap && data_max_size > buf.len() + 8 {
+        if fec_wrap && max_size > buf.len() + 16 && source_raw_budget >= 8 {
+            let pre_fec_src = buf.len();
             if (self.config.chrome_parrot || self.config.early_data_jitter)
                 && self.streams.can_send_stream_data()
-                && data_max_size.saturating_sub(buf.len()) >= 256
+                && max_size.saturating_sub(buf.len()) >= 256
                 && self.fec.next_source_id() < 6
             {
                 let pad_len = self.rng.random_range(4..=32usize);
                 buf.resize(buf.len() + pad_len, 0);
             }
             let sid = self.fec.next_source_id();
-            let pre_fec_src = buf.len();
             buf.write(frame::FrameType::FEC_SRC);
             buf.write_var(sid);
             let after_fec_src = buf.len();
-            fec_src_state = Some((sid, pre_fec_src, after_fec_src));
+            if max_size > after_fec_src + 8 {
+                data_max_size = max_size.min(after_fec_src.saturating_add(source_raw_budget));
+                fec_src_state = Some((sid, pre_fec_src, after_fec_src));
+            } else {
+                buf.truncate(pre_fec_src);
+            }
         }
 
         // Choose the packet lane once so FEC redundancy, tail repair and FEC_REPAIR

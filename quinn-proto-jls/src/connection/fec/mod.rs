@@ -11,16 +11,12 @@ use std::{
 use bytes::Bytes;
 
 use crate::{
-    Duration, Instant,
+    Duration, Instant, VarInt,
     config::{FecConfig, FecMode},
     frame::{FecFeedback, FecRepair, FecTelemetry},
 };
 
 pub(super) mod gf256;
-
-/// Extra bytes reserved inside 1-RTT packets when FEC TX is active so that
-/// every generated `FEC_REPAIR` frame fits within `current_mtu`.
-pub(super) const FEC_REPAIR_OVERHEAD: usize = 24;
 
 /// Maximum queued repair frames awaiting transmission.
 const MAX_PENDING_REPAIRS: usize = 8;
@@ -32,6 +28,37 @@ const V2_MAX_WINDOW_LEN: u8 = 24;
 
 /// Internal length prefix bytes prepended to each source symbol before GF(256) coding.
 const LEN_PREFIX: usize = 2;
+
+/// Fixed `FEC_REPAIR` header bytes other than the base ID and data-length varints:
+/// frame type varint (2) + window_len (1) + seed (2).
+const REPAIR_HEADER_FIXED: usize = 2 + 1 + 2;
+/// Worst-case varint size for a 64-bit source base ID.
+const MAX_VARINT_SIZE: usize = 8;
+
+/// Largest `FEC_REPAIR` data payload that fits within `max_frame_space` bytes.
+///
+/// Uses the worst-case base-ID varint size so any repair frame generated from a
+/// source symbol of this size or smaller is guaranteed to fit within the frame
+/// budget.
+pub(super) fn max_repair_data_len(max_frame_space: usize) -> usize {
+    let fixed = REPAIR_HEADER_FIXED + MAX_VARINT_SIZE;
+    let avail = max_frame_space.saturating_sub(fixed);
+    let mut len = avail;
+    while len > 0 {
+        let len_size = VarInt::from_u64(len as u64).map_or(8, |v| v.size());
+        if len_size + len <= avail {
+            return len;
+        }
+        len -= 1;
+    }
+    0
+}
+
+/// Largest raw source payload whose wrapped symbol still fits inside a
+/// `FEC_REPAIR` frame within `max_frame_space`.
+pub(super) fn max_source_raw_len(max_frame_space: usize) -> usize {
+    max_repair_data_len(max_frame_space).saturating_sub(LEN_PREFIX)
+}
 
 /// Number of recent symbols covered by a tail-loss repair frame.
 const TAIL_REPAIR_SPAN: usize = 4;
@@ -65,6 +92,26 @@ const POLICER_MIN_LOSS_RATE: f32 = 0.05;
 
 /// Minimum absolute loss-rate jump over the prior epoch to distinguish policer from floor loss.
 const POLICER_LOSS_JUMP_MIN: f32 = 0.03;
+
+/// Minimum repair packet observations in an epoch before judging FEC efficiency.
+const EFFICIENCY_MIN_REPAIR_PACKETS: u32 = 8;
+/// Minimum repair share increase over the previous epoch that signals rising repair pressure.
+const EFFICIENCY_REPAIR_GROWTH_MIN: f32 = 0.02;
+/// Maximum goodput growth ratio while repair pressure rises before treating it as a plateau.
+const EFFICIENCY_GOODPUT_PLATEAU_RATIO: f32 = 1.02;
+/// Repair loss rate at or above which proactive repairs are considered heavily lost.
+const EFFICIENCY_REPAIR_LOSS_RATE: f32 = 0.25;
+/// Minimum repair loss rate for a relative-loss guard to trigger.
+const EFFICIENCY_REPAIR_LOSS_FLOOR: f32 = 0.15;
+/// Repair loss rate relative to non-repair loss rate that indicates repairs are targeted.
+const EFFICIENCY_REPAIR_LOSS_RATIO: f32 = 1.5;
+/// Minimum goodput growth that marks an efficiency recovery epoch.
+const EFFICIENCY_GOODPUT_RECOVERY_RATIO: f32 = 1.05;
+/// Repair share at or above which proactive redundancy is considered disproportionate
+/// when delivered goodput is no longer improving.
+const EFFICIENCY_HIGH_REPAIR_RATE: f32 = 0.12;
+/// Minimum ratio by which the absolute repair packet rate must grow over the prior epoch.
+const EFFICIENCY_REPAIR_RATE_GROWTH_RATIO: f32 = 1.15;
 
 /// Maximum incremental HARQ repair frames emitted in response to one feedback frame.
 const MAX_HARQ_REPAIRS_PER_FEEDBACK: usize = 2;
@@ -161,12 +208,26 @@ pub(super) struct FecController {
     epoch_acked_bytes: u64,
     epoch_lost_bytes: u64,
     epoch_packets: u32,
+    epoch_lost_packets: u32,
+    epoch_repair_packets: u32,
+    epoch_repair_lost_packets: u32,
+    epoch_goodput_bytes: u64,
     prev_send_rate: f32,
     prev_delivery_rate: f32,
     prev_loss_rate: f32,
+    prev_goodput_rate: f32,
+    prev_repair_packet_rate: f32,
+    prev_repair_rate: f32,
     policer_scale: f32,
     policer_hold_epochs: u8,
     policer_backoff_events: u64,
+    efficiency_scale: f32,
+    efficiency_hold_epochs: u8,
+    efficiency_backoff_events: u64,
+    repair_packets_lost: u64,
+    repair_packet_rate: f32,
+    repair_loss_rate: f32,
+    effective_goodput_bps: u64,
     consecutive_losses: u8,
     burst_hold_packets: u16,
     burst_stride: u8,
@@ -186,12 +247,26 @@ impl FecController {
             epoch_acked_bytes: 0,
             epoch_lost_bytes: 0,
             epoch_packets: 0,
+            epoch_lost_packets: 0,
+            epoch_repair_packets: 0,
+            epoch_repair_lost_packets: 0,
+            epoch_goodput_bytes: 0,
             prev_send_rate: 0.0,
             prev_delivery_rate: 0.0,
             prev_loss_rate: 0.0,
+            prev_goodput_rate: 0.0,
+            prev_repair_packet_rate: 0.0,
+            prev_repair_rate: 0.0,
             policer_scale: 1.0,
             policer_hold_epochs: 0,
             policer_backoff_events: 0,
+            efficiency_scale: 1.0,
+            efficiency_hold_epochs: 0,
+            efficiency_backoff_events: 0,
+            repair_packets_lost: 0,
+            repair_packet_rate: 0.0,
+            repair_loss_rate: 0.0,
+            effective_goodput_bps: 0,
             consecutive_losses: 0,
             burst_hold_packets: 0,
             burst_stride: MIN_INTERLEAVE_STRIDE,
@@ -205,6 +280,7 @@ impl FecController {
         bytes: u64,
         smoothed_rtt: Duration,
         min_rtt: Duration,
+        is_repair: bool,
     ) {
         self.loss_ewma *= 0.96;
         self.consecutive_losses = 0;
@@ -218,6 +294,11 @@ impl FecController {
         }
         self.epoch_acked_bytes = self.epoch_acked_bytes.saturating_add(bytes);
         self.epoch_packets = self.epoch_packets.saturating_add(1);
+        if is_repair {
+            self.epoch_repair_packets = self.epoch_repair_packets.saturating_add(1);
+        } else {
+            self.epoch_goodput_bytes = self.epoch_goodput_bytes.saturating_add(bytes);
+        }
         self.maybe_evaluate_epoch(now);
     }
 
@@ -227,6 +308,7 @@ impl FecController {
         bytes: u64,
         smoothed_rtt: Duration,
         min_rtt: Duration,
+        is_repair: bool,
     ) {
         self.loss_ewma = self.loss_ewma * 0.96 + 0.04;
         self.consecutive_losses = self.consecutive_losses.saturating_add(1);
@@ -239,6 +321,12 @@ impl FecController {
         }
         self.epoch_lost_bytes = self.epoch_lost_bytes.saturating_add(bytes);
         self.epoch_packets = self.epoch_packets.saturating_add(1);
+        self.epoch_lost_packets = self.epoch_lost_packets.saturating_add(1);
+        if is_repair {
+            self.epoch_repair_packets = self.epoch_repair_packets.saturating_add(1);
+            self.epoch_repair_lost_packets = self.epoch_repair_lost_packets.saturating_add(1);
+            self.repair_packets_lost = self.repair_packets_lost.saturating_add(1);
+        }
         self.maybe_evaluate_epoch(now);
     }
 
@@ -294,47 +382,134 @@ impl FecController {
             0.0
         };
 
+        let repair_packets = self.epoch_repair_packets;
+        let repair_loss_rate = if repair_packets > 0 {
+            self.epoch_repair_lost_packets as f32 / repair_packets as f32
+        } else {
+            0.0
+        };
+        let repair_packet_rate = if self.epoch_packets > 0 {
+            repair_packets as f32 / self.epoch_packets as f32
+        } else {
+            0.0
+        };
+        let nonrepair_packets = self.epoch_packets.saturating_sub(repair_packets);
+        let nonrepair_lost = self
+            .epoch_lost_packets
+            .saturating_sub(self.epoch_repair_lost_packets);
+        let nonrepair_loss = if nonrepair_packets > 0 {
+            nonrepair_lost as f32 / nonrepair_packets as f32
+        } else {
+            0.0
+        };
+        let goodput_rate = self.epoch_goodput_bytes as f32 / secs;
+        let repair_rate = repair_packets as f32 / secs;
+
+        self.repair_packet_rate = repair_packet_rate;
+        self.repair_loss_rate = repair_loss_rate;
+        self.effective_goodput_bps = (goodput_rate * 8.0).min(u64::MAX as f32) as u64;
+
         if elapsed > POLICER_MAX_EPOCH_GAP {
             self.prev_send_rate = 0.0;
+            self.prev_delivery_rate = 0.0;
+            self.prev_loss_rate = 0.0;
+            self.prev_goodput_rate = 0.0;
+            self.prev_repair_packet_rate = 0.0;
+            self.prev_repair_rate = 0.0;
             self.policer_scale = (self.policer_scale + 0.25).min(1.0);
-        } else if self.prev_send_rate > 0.0 {
-            let delta_s = send_rate - self.prev_send_rate;
-            let delta_d = delivery_rate - self.prev_delivery_rate;
-            let rate_pushed =
-                send_rate >= self.prev_send_rate * POLICER_RATE_INCREASE_RATIO && delta_s > 0.0;
-            let policer_hit = rate_pushed
-                && epoch_loss >= POLICER_MIN_LOSS_RATE
-                && epoch_loss > self.prev_loss_rate + POLICER_LOSS_JUMP_MIN
-                && (delta_d / delta_s) < POLICER_MARGINAL_DELIVERY_THRESHOLD;
-            if policer_hit {
-                self.policer_backoff_events = self.policer_backoff_events.saturating_add(1);
-                self.policer_scale = if self.policer_scale > 0.5 {
-                    0.5
-                } else if self.policer_scale > 0.25 {
-                    0.25
-                } else {
-                    0.0
-                };
-                self.policer_hold_epochs = 2;
-            } else if self.policer_hold_epochs > 0 {
-                self.policer_hold_epochs -= 1;
-            } else if self.policer_scale < 1.0 {
-                let step = if epoch_loss < 0.03 || (rate_pushed && (delta_d / delta_s) >= 0.55) {
-                    0.25
-                } else {
-                    0.125
-                };
-                self.policer_scale = (self.policer_scale + step).min(1.0);
+            self.efficiency_scale = (self.efficiency_scale + 0.25).min(1.0);
+            self.efficiency_hold_epochs = 0;
+        } else {
+            if self.prev_send_rate > 0.0 {
+                let delta_s = send_rate - self.prev_send_rate;
+                let delta_d = delivery_rate - self.prev_delivery_rate;
+                let rate_pushed =
+                    send_rate >= self.prev_send_rate * POLICER_RATE_INCREASE_RATIO && delta_s > 0.0;
+                let policer_hit = rate_pushed
+                    && epoch_loss >= POLICER_MIN_LOSS_RATE
+                    && epoch_loss > self.prev_loss_rate + POLICER_LOSS_JUMP_MIN
+                    && (delta_d / delta_s) < POLICER_MARGINAL_DELIVERY_THRESHOLD;
+                if policer_hit {
+                    self.policer_backoff_events = self.policer_backoff_events.saturating_add(1);
+                    self.policer_scale = if self.policer_scale > 0.5 {
+                        0.5
+                    } else if self.policer_scale > 0.25 {
+                        0.25
+                    } else {
+                        0.0
+                    };
+                    self.policer_hold_epochs = 2;
+                } else if self.policer_hold_epochs > 0 {
+                    self.policer_hold_epochs -= 1;
+                } else if self.policer_scale < 1.0 {
+                    let step = if epoch_loss < 0.03 || (rate_pushed && (delta_d / delta_s) >= 0.55)
+                    {
+                        0.25
+                    } else {
+                        0.125
+                    };
+                    self.policer_scale = (self.policer_scale + step).min(1.0);
+                }
+            }
+
+            if self.mode == FecMode::Adaptive {
+                let repair_loss_high = repair_packets >= EFFICIENCY_MIN_REPAIR_PACKETS
+                    && (repair_loss_rate >= EFFICIENCY_REPAIR_LOSS_RATE
+                        || (repair_loss_rate >= EFFICIENCY_REPAIR_LOSS_FLOOR
+                            && nonrepair_packets > 0
+                            && (nonrepair_loss == 0.0
+                                || repair_loss_rate
+                                    >= nonrepair_loss * EFFICIENCY_REPAIR_LOSS_RATIO)));
+                let repair_growing = repair_packets >= EFFICIENCY_MIN_REPAIR_PACKETS
+                    && self.prev_repair_packet_rate > 0.0
+                    && (repair_packet_rate
+                        >= self.prev_repair_packet_rate + EFFICIENCY_REPAIR_GROWTH_MIN
+                        || (self.prev_repair_rate > 0.0
+                            && repair_rate
+                                >= self.prev_repair_rate * EFFICIENCY_REPAIR_RATE_GROWTH_RATIO));
+                let goodput_plateau = self.prev_goodput_rate > 0.0
+                    && goodput_rate <= self.prev_goodput_rate * EFFICIENCY_GOODPUT_PLATEAU_RATIO;
+                let repair_elevated =
+                    repair_growing || repair_packet_rate >= EFFICIENCY_HIGH_REPAIR_RATE;
+                let inefficient = repair_loss_high || (goodput_plateau && repair_elevated);
+                if inefficient {
+                    self.efficiency_backoff_events =
+                        self.efficiency_backoff_events.saturating_add(1);
+                    self.efficiency_scale = if self.efficiency_scale > 0.5 {
+                        0.5
+                    } else if self.efficiency_scale > 0.25 {
+                        0.25
+                    } else {
+                        0.0
+                    };
+                    self.efficiency_hold_epochs = 2;
+                } else if self.efficiency_hold_epochs > 0 {
+                    self.efficiency_hold_epochs -= 1;
+                } else if self.efficiency_scale < 1.0 {
+                    let goodput_improving = self.prev_goodput_rate > 0.0
+                        && goodput_rate
+                            >= self.prev_goodput_rate * EFFICIENCY_GOODPUT_RECOVERY_RATIO;
+                    if goodput_improving || epoch_loss < 0.03 {
+                        self.efficiency_scale = (self.efficiency_scale + 0.25).min(1.0);
+                    }
+                }
             }
         }
 
         self.prev_send_rate = send_rate;
         self.prev_delivery_rate = delivery_rate;
         self.prev_loss_rate = epoch_loss;
+        self.prev_goodput_rate = goodput_rate;
+        self.prev_repair_packet_rate = repair_packet_rate;
+        self.prev_repair_rate = repair_rate;
         self.epoch_start = Some(now);
         self.epoch_acked_bytes = 0;
         self.epoch_lost_bytes = 0;
         self.epoch_packets = 0;
+        self.epoch_lost_packets = 0;
+        self.epoch_repair_packets = 0;
+        self.epoch_repair_lost_packets = 0;
+        self.epoch_goodput_bytes = 0;
     }
 
     fn update_rtt(&mut self, smoothed_rtt: Duration, min_rtt: Duration) {
@@ -358,6 +533,30 @@ impl FecController {
         self.policer_backoff_events
     }
 
+    pub(super) fn repair_packets_lost(&self) -> u64 {
+        self.repair_packets_lost
+    }
+
+    pub(super) fn repair_packet_rate(&self) -> f32 {
+        self.repair_packet_rate
+    }
+
+    pub(super) fn repair_loss_rate(&self) -> f32 {
+        self.repair_loss_rate
+    }
+
+    pub(super) fn effective_goodput_bps(&self) -> u64 {
+        self.effective_goodput_bps
+    }
+
+    pub(super) fn efficiency_backoff_events(&self) -> u64 {
+        self.efficiency_backoff_events
+    }
+
+    pub(super) fn efficiency_scale(&self) -> f32 {
+        self.efficiency_scale
+    }
+
     pub(super) fn is_congested(&self) -> bool {
         let rtt_congested = self.min_rtt > Duration::ZERO
             && self.latest_rtt > Duration::ZERO
@@ -373,11 +572,23 @@ impl FecController {
         self.epoch_acked_bytes = 0;
         self.epoch_lost_bytes = 0;
         self.epoch_packets = 0;
+        self.epoch_lost_packets = 0;
+        self.epoch_repair_packets = 0;
+        self.epoch_repair_lost_packets = 0;
+        self.epoch_goodput_bytes = 0;
         self.prev_send_rate = 0.0;
         self.prev_delivery_rate = 0.0;
         self.prev_loss_rate = 0.0;
+        self.prev_goodput_rate = 0.0;
+        self.prev_repair_packet_rate = 0.0;
+        self.prev_repair_rate = 0.0;
         self.policer_scale = 1.0;
         self.policer_hold_epochs = 0;
+        self.efficiency_scale = 1.0;
+        self.efficiency_hold_epochs = 0;
+        self.repair_packet_rate = 0.0;
+        self.repair_loss_rate = 0.0;
+        self.effective_goodput_bps = 0;
         self.consecutive_losses = 0;
         self.burst_hold_packets = 0;
         self.burst_stride = MIN_INTERLEAVE_STRIDE;
@@ -415,7 +626,7 @@ impl FecController {
                 let pscale = if is_interactive {
                     self.policer_scale.max(0.5)
                 } else {
-                    self.policer_scale
+                    self.policer_scale * self.efficiency_scale
                 };
                 raw * pscale
             }
@@ -493,10 +704,13 @@ pub(super) struct FecEncoder {
     acked_or_recovered: BTreeSet<u64>,
     dropped_oversized_repairs: u64,
     last_was_interactive: bool,
+    max_frame_space: usize,
+    max_symbol_encoded_len: usize,
 }
 
 impl FecEncoder {
     pub(super) fn new(cfg: &FecConfig) -> Self {
+        let default_frame_space = u16::MAX as usize;
         Self {
             base_window_size: cfg.window_size.clamp(2, MAX_WINDOW_LEN) as usize,
             tail_repair: cfg.tail_repair,
@@ -516,7 +730,46 @@ impl FecEncoder {
             acked_or_recovered: BTreeSet::new(),
             dropped_oversized_repairs: 0,
             last_was_interactive: false,
+            max_frame_space: default_frame_space,
+            max_symbol_encoded_len: max_repair_data_len(default_frame_space),
         }
+    }
+
+    /// Update the encoder's frame-space budget for the current path MTU.
+    ///
+    /// When the budget shrinks, queued repairs that no longer fit and source
+    /// window symbols that can no longer be covered by an in-budget repair are
+    /// pruned proactively. They are not counted as oversized repair drops because
+    /// they were valid when generated; this keeps `dropped_oversized_repairs`
+    /// reserved for genuine invariant violations.
+    pub(super) fn set_frame_space(&mut self, max_frame_space: usize) {
+        let max_symbol_encoded_len = max_repair_data_len(max_frame_space);
+        if max_symbol_encoded_len < self.max_symbol_encoded_len {
+            self.urgent_repairs
+                .retain(|r| r.encoded_size() <= max_frame_space);
+            self.bulk_repairs
+                .retain(|r| r.encoded_size() <= max_frame_space);
+            if let Some(last_oversized) = self
+                .window
+                .iter()
+                .rposition(|s| s.encoded.len() > max_symbol_encoded_len)
+            {
+                for _ in 0..=last_oversized {
+                    self.window.pop_front();
+                }
+                if self.window.is_empty() {
+                    self.debt = 0.0;
+                    self.unprotected_tail_count = 0;
+                }
+            }
+        }
+        self.max_frame_space = max_frame_space;
+        self.max_symbol_encoded_len = max_symbol_encoded_len;
+    }
+
+    #[cfg(test)]
+    pub(super) fn max_frame_space(&self) -> usize {
+        self.max_frame_space
     }
 
     pub(super) fn next_source_id(&self) -> u64 {
@@ -637,12 +890,24 @@ impl FecEncoder {
         v3_enabled: bool,
     ) {
         if raw.len() > u16::MAX as usize {
+            if id >= self.next_source_id {
+                self.next_source_id = id + 1;
+            }
             return;
         }
         if id >= self.next_source_id {
             self.next_source_id = id + 1;
         }
         self.last_was_interactive = is_interactive;
+        if raw.len().saturating_add(LEN_PREFIX) > self.max_symbol_encoded_len {
+            // The packet is too large to be covered by a repair frame within the
+            // current MTU budget. Drop older window entries too so subsequent
+            // repairs stay contiguous and never reference this skipped symbol.
+            self.window.clear();
+            self.debt = 0.0;
+            self.unprotected_tail_count = 0;
+            return;
+        }
         self.window.push_back(SourceSymbol {
             id,
             encoded: wrap_source(raw),
@@ -1494,6 +1759,10 @@ impl FecState {
         }
     }
 
+    pub(super) fn set_frame_space(&mut self, max_frame_space: usize) {
+        self.encoder.set_frame_space(max_frame_space);
+    }
+
     pub(super) fn drop_oversized_repairs(&mut self, max_frame_space: usize) {
         self.encoder.drop_oversized_repairs(max_frame_space);
     }
@@ -1508,10 +1777,11 @@ impl FecState {
         bytes: u64,
         smoothed_rtt: Duration,
         min_rtt: Duration,
+        is_repair: bool,
     ) {
         if self.rx_enabled {
             self.controller
-                .on_physical_ack(now, bytes, smoothed_rtt, min_rtt);
+                .on_physical_ack(now, bytes, smoothed_rtt, min_rtt, is_repair);
         }
     }
 
@@ -1521,10 +1791,11 @@ impl FecState {
         bytes: u64,
         smoothed_rtt: Duration,
         min_rtt: Duration,
+        is_repair: bool,
     ) {
         if self.rx_enabled {
             self.controller
-                .on_physical_loss(now, bytes, smoothed_rtt, min_rtt);
+                .on_physical_loss(now, bytes, smoothed_rtt, min_rtt, is_repair);
         }
     }
 
@@ -1569,6 +1840,7 @@ impl FecState {
     pub(super) fn on_path_migrated(&mut self, new_frame_space: usize) {
         if self.rx_enabled {
             self.controller.on_path_migrated();
+            self.encoder.set_frame_space(new_frame_space);
             self.encoder.drop_oversized_repairs(new_frame_space);
         }
     }
@@ -1644,6 +1916,12 @@ impl FecState {
             peer_suppressed_duplicates: self.peer_suppressed_duplicates,
             burst_interleave_repairs: self.encoder.burst_interleave_repairs,
             burst_events: self.controller.burst_events(),
+            repair_packets_lost: self.controller.repair_packets_lost(),
+            repair_packet_rate: self.controller.repair_packet_rate(),
+            repair_loss_rate: self.controller.repair_loss_rate(),
+            effective_goodput_bps: self.controller.effective_goodput_bps(),
+            efficiency_backoff_events: self.controller.efficiency_backoff_events(),
+            efficiency_scale: self.controller.efficiency_scale(),
             loss_ewma: self.controller.loss_rate(),
             target_redundancy: if self.tx_active() {
                 self.controller.target_redundancy()
@@ -1799,16 +2077,16 @@ mod tests {
 
         // Low loss -> 0% redundancy
         for _ in 0..50 {
-            ctrl.on_physical_ack(now, 1200, Duration::from_millis(105), min_rtt);
+            ctrl.on_physical_ack(now, 1200, Duration::from_millis(105), min_rtt, false);
         }
         assert_eq!(ctrl.target_redundancy(), 0.0);
 
         // 20% random loss, stable RTT -> elevated redundancy near 20-25%
         for i in 0..200 {
             if i % 5 == 0 {
-                ctrl.on_physical_loss(now, 1200, Duration::from_millis(110), min_rtt);
+                ctrl.on_physical_loss(now, 1200, Duration::from_millis(110), min_rtt, false);
             } else {
-                ctrl.on_physical_ack(now, 1200, Duration::from_millis(110), min_rtt);
+                ctrl.on_physical_ack(now, 1200, Duration::from_millis(110), min_rtt, false);
             }
         }
         let steady = ctrl.target_redundancy();
@@ -1818,12 +2096,12 @@ mod tests {
         );
 
         // RTT inflation 1.7x -> congestion brake halves redundancy
-        ctrl.on_physical_ack(now, 1200, Duration::from_millis(170), min_rtt);
+        ctrl.on_physical_ack(now, 1200, Duration::from_millis(170), min_rtt, false);
         let braked = ctrl.target_redundancy();
         assert!(braked < steady * 0.6 && braked > 0.05, "got {braked}");
 
         // Severe RTT inflation 2.2x -> brake cuts redundancy to 0
-        ctrl.on_physical_ack(now, 1200, Duration::from_millis(220), min_rtt);
+        ctrl.on_physical_ack(now, 1200, Duration::from_millis(220), min_rtt, false);
         assert_eq!(ctrl.target_redundancy(), 0.0);
     }
 
@@ -1852,6 +2130,70 @@ mod tests {
     }
 
     #[test]
+    fn frame_space_shrink_prunes_unsendable_symbols_without_oversized_drops() {
+        let cfg = test_cfg(FecMode::Fixed);
+        let mut enc = FecEncoder::new(&cfg);
+
+        let large_space = 1200;
+        let small_space = 1100;
+        enc.set_frame_space(large_space);
+        let large_raw = vec![0x55u8; max_source_raw_len(large_space)];
+        for id in 0..4 {
+            enc.push_source(id, &large_raw, 0.5, false, false);
+        }
+        let old_size = enc.peek_repair_encoded_size().expect("large repair queued");
+        assert!(old_size > small_space && old_size <= large_space);
+
+        // Simulate an MTU/frame-space shrink (e.g. black hole reset or peer max payload clamp).
+        enc.set_frame_space(small_space);
+        enc.drop_oversized_repairs(small_space);
+        assert_eq!(enc.dropped_oversized_repairs, 0);
+        assert!(enc.pending_repair_len() == 0);
+        assert!(enc.window.is_empty());
+
+        let small_raw = vec![0x66u8; max_source_raw_len(small_space)];
+        for id in 4..8 {
+            enc.push_source(id, &small_raw, 0.5, false, false);
+        }
+        while let Some(repair) = enc.pop_repair() {
+            assert!(
+                repair.encoded_size() <= small_space,
+                "repair size {} exceeds new frame space {small_space}",
+                repair.encoded_size()
+            );
+        }
+
+        // A symbol too large for the new budget is skipped without leaving a gap in the window.
+        let too_large = vec![0x77u8; max_source_raw_len(small_space) + 1];
+        enc.push_source(8, &too_large, 1.0, false, false);
+        enc.drop_oversized_repairs(small_space);
+        assert_eq!(enc.dropped_oversized_repairs, 0);
+        assert_eq!(enc.next_source_id(), 9);
+        assert!(enc.window.is_empty());
+        assert!(enc.pop_repair().is_none());
+    }
+
+    #[test]
+    fn max_repair_data_len_fits_worst_case_repair_header() {
+        for max_frame_space in [256usize, 512, 1200, 1360, 1452, 65_527] {
+            let data_len = max_repair_data_len(max_frame_space);
+            assert!(data_len > 0, "frame space {max_frame_space} too small");
+            let max_base_id = (1u64 << 62) - 1;
+            let repair = FecRepair {
+                base_id: max_base_id,
+                window_len: MAX_WINDOW_LEN,
+                seed: u16::MAX,
+                data: Bytes::from(vec![0u8; data_len]),
+            };
+            assert!(
+                repair.encoded_size() <= max_frame_space,
+                "repair {} exceeds frame space {max_frame_space}",
+                repair.encoded_size()
+            );
+        }
+    }
+
+    #[test]
     fn initial_loss_rate_warm_starts_redundancy_and_decays() {
         let cfg = FecConfig {
             enabled: true,
@@ -1867,7 +2209,7 @@ mod tests {
         let min_rtt = Duration::from_millis(100);
         let now = Instant::now();
         for _ in 0..80 {
-            ctrl.on_physical_ack(now, 1200, Duration::from_millis(105), min_rtt);
+            ctrl.on_physical_ack(now, 1200, Duration::from_millis(105), min_rtt, false);
         }
         assert_eq!(ctrl.target_redundancy(), 0.0);
     }
@@ -1909,6 +2251,7 @@ mod tests {
             1200,
             Duration::from_millis(250),
             Duration::from_millis(100),
+            false,
         );
         assert!(state.is_congested());
         assert!(state.tx_active());
@@ -1941,9 +2284,9 @@ mod tests {
             let is_loss = (u64::from(i + 1) * u64::from(lost_pkts)) / u64::from(total)
                 > (u64::from(i) * u64::from(lost_pkts)) / u64::from(total);
             if is_loss {
-                ctrl.on_physical_loss(t, pkt_bytes, rtt, rtt);
+                ctrl.on_physical_loss(t, pkt_bytes, rtt, rtt, false);
             } else {
-                ctrl.on_physical_ack(t, pkt_bytes, rtt, rtt);
+                ctrl.on_physical_ack(t, pkt_bytes, rtt, rtt, false);
             }
         }
         t
@@ -2031,6 +2374,143 @@ mod tests {
         assert!(!ctrl.is_congested());
         assert!((ctrl.policer_scale - 1.0).abs() < 1e-6);
         assert!(ctrl.target_redundancy_for(false) > 0.10);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn feed_mixed_epoch(
+        ctrl: &mut FecController,
+        start: Instant,
+        duration_ms: u64,
+        data_acked: u32,
+        data_lost: u32,
+        repair_acked: u32,
+        repair_lost: u32,
+        pkt_bytes: u64,
+        rtt: Duration,
+    ) -> Instant {
+        let total = data_acked + data_lost + repair_acked + repair_lost;
+        let end = start + Duration::from_millis(duration_ms);
+        let data_lost_end = data_acked + data_lost;
+        let repair_acked_end = data_lost_end + repair_acked;
+        for i in 0..total {
+            let t = if i + 1 == total { end } else { start };
+            if i < data_acked {
+                ctrl.on_physical_ack(t, pkt_bytes, rtt, rtt, false);
+            } else if i < data_lost_end {
+                ctrl.on_physical_loss(t, pkt_bytes, rtt, rtt, false);
+            } else if i < repair_acked_end {
+                ctrl.on_physical_ack(t, pkt_bytes, rtt, rtt, true);
+            } else {
+                ctrl.on_physical_loss(t, pkt_bytes, rtt, rtt, true);
+            }
+        }
+        end
+    }
+
+    #[test]
+    fn efficiency_guard_backs_off_when_repair_pressure_rises_but_goodput_plateaus() {
+        let cfg = FecConfig {
+            enabled: true,
+            mode: FecMode::Adaptive,
+            max_redundancy: 0.35,
+            initial_loss_rate: 0.20,
+            ..Default::default()
+        };
+        let mut ctrl = FecController::new(&cfg);
+        let rtt = Duration::from_millis(100);
+        let mut t = Instant::now();
+
+        // Baseline epoch: low repair share and baseline goodput.
+        t = feed_mixed_epoch(&mut ctrl, t, 600, 30, 0, 4, 0, 1200, rtt);
+        assert_eq!(ctrl.efficiency_backoff_events(), 0);
+        assert_eq!(ctrl.efficiency_scale(), 1.0);
+
+        // Repair share grows while delivered goodput stays flat (or drops):
+        // guard halves proactive bulk redundancy.
+        let _ = feed_mixed_epoch(
+            &mut ctrl,
+            t + Duration::from_millis(1),
+            600,
+            24,
+            0,
+            12,
+            0,
+            1200,
+            rtt,
+        );
+        assert_eq!(ctrl.efficiency_backoff_events(), 1);
+        assert_eq!(ctrl.efficiency_scale(), 0.5);
+        assert!(ctrl.repair_packet_rate() > 0.25);
+        assert!(ctrl.effective_goodput_bps() > 0);
+
+        // Interactive redundancy is not throttled by the bulk efficiency guard.
+        ctrl.loss_ewma = 0.20;
+        let bulk = ctrl.target_redundancy_for(false);
+        let interactive = ctrl.target_redundancy_for(true);
+        assert!(bulk > 0.0 && interactive > bulk * 1.5);
+    }
+
+    #[test]
+    fn efficiency_guard_backs_off_when_repair_packets_are_heavily_lost() {
+        let cfg = FecConfig {
+            enabled: true,
+            mode: FecMode::Adaptive,
+            max_redundancy: 0.35,
+            initial_loss_rate: 0.15,
+            ..Default::default()
+        };
+        let mut ctrl = FecController::new(&cfg);
+        let rtt = Duration::from_millis(100);
+        let mut t = Instant::now();
+
+        t = feed_mixed_epoch(&mut ctrl, t, 600, 30, 0, 10, 0, 1200, rtt);
+        assert_eq!(ctrl.efficiency_backoff_events(), 0);
+
+        // Repairs themselves are completely lost in the next epoch.
+        let _ = feed_mixed_epoch(
+            &mut ctrl,
+            t + Duration::from_millis(1),
+            600,
+            30,
+            0,
+            0,
+            10,
+            1200,
+            rtt,
+        );
+        assert_eq!(ctrl.efficiency_backoff_events(), 1);
+        assert_eq!(ctrl.efficiency_scale(), 0.5);
+        assert!(ctrl.repair_loss_rate() >= EFFICIENCY_REPAIR_LOSS_RATE);
+        assert_eq!(ctrl.repair_packets_lost(), 10);
+    }
+
+    #[test]
+    fn efficiency_guard_keeps_redundancy_when_repairs_grow_with_goodput() {
+        let cfg = FecConfig {
+            enabled: true,
+            mode: FecMode::Adaptive,
+            max_redundancy: 0.35,
+            initial_loss_rate: 0.20,
+            ..Default::default()
+        };
+        let mut ctrl = FecController::new(&cfg);
+        let rtt = Duration::from_millis(100);
+        let mut t = Instant::now();
+
+        t = feed_mixed_epoch(&mut ctrl, t, 600, 20, 0, 8, 0, 1200, rtt);
+        let _ = feed_mixed_epoch(
+            &mut ctrl,
+            t + Duration::from_millis(1),
+            600,
+            30,
+            0,
+            15,
+            0,
+            1200,
+            rtt,
+        );
+        assert_eq!(ctrl.efficiency_backoff_events(), 0);
+        assert_eq!(ctrl.efficiency_scale(), 1.0);
     }
 
     #[test]
@@ -2163,16 +2643,16 @@ mod tests {
         let rtt = Duration::from_millis(100);
         let now = Instant::now();
 
-        ctrl.on_physical_loss(now, 1200, rtt, rtt);
-        ctrl.on_physical_loss(now, 1200, rtt, rtt);
+        ctrl.on_physical_loss(now, 1200, rtt, rtt, false);
+        ctrl.on_physical_loss(now, 1200, rtt, rtt, false);
         assert!(!ctrl.is_burst_mode());
-        ctrl.on_physical_loss(now, 1200, rtt, rtt);
+        ctrl.on_physical_loss(now, 1200, rtt, rtt, false);
         assert!(ctrl.is_burst_mode());
         assert_eq!(ctrl.burst_events(), 1);
 
         // Decay after BURST_HOLD_PACKETS ACKs.
         for _ in 0..BURST_HOLD_PACKETS {
-            ctrl.on_physical_ack(now, 1200, rtt, rtt);
+            ctrl.on_physical_ack(now, 1200, rtt, rtt, false);
         }
         assert!(!ctrl.is_burst_mode());
 
@@ -2525,7 +3005,9 @@ mod tests {
         let rtt = Duration::from_millis(100);
         let now = Instant::now();
         for _ in 0..BURST_HOLD_PACKETS_STRIDE_4 {
-            server.controller.on_physical_ack(now, 1200, rtt, rtt);
+            server
+                .controller
+                .on_physical_ack(now, 1200, rtt, rtt, false);
         }
         assert!(!server.controller.is_burst_mode());
         assert_eq!(server.controller.burst_stride(), 2);

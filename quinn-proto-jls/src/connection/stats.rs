@@ -204,6 +204,18 @@ pub struct FecStats {
     pub burst_interleave_repairs: u64,
     /// Number of times consecutive burst loss mode was triggered
     pub burst_events: u64,
+    /// Total FEC_REPAIR packets physically detected lost
+    pub repair_packets_lost: u64,
+    /// Share of observed ack-eliciting packets that were FEC_REPAIR frames in the last epoch
+    pub repair_packet_rate: f32,
+    /// Physical loss rate of FEC_REPAIR packets in the last epoch
+    pub repair_loss_rate: f32,
+    /// Delivered non-repair bytes per second in the last epoch (effective FEC goodput)
+    pub effective_goodput_bps: u64,
+    /// Number of times proactive bulk redundancy was throttled by the FEC efficiency guard
+    pub efficiency_backoff_events: u64,
+    /// Current efficiency guard scale applied to proactive bulk redundancy (0.0..=1.0)
+    pub efficiency_scale: f32,
     /// Current EWMA physical loss estimate (0.0..=1.0)
     pub loss_ewma: f32,
     /// Current adaptive/fixed target repair redundancy ratio

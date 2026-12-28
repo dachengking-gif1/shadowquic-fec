@@ -4500,6 +4500,106 @@ fn mimicry_pads_light_load_and_fec_repair_without_oversized_drops() {
 }
 
 #[test]
+fn fec_repairs_stay_within_budget_after_mtu_blackhole_reset() {
+    let _guard = subscribe();
+    let c_gate = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let mut c_tp = TransportConfig::default();
+    c_tp.fec_config(Some(FecConfig {
+        enabled: true,
+        mode: FecMode::Fixed,
+        max_redundancy: 0.35,
+        fixed_redundancy: 0.35,
+        window_size: 16,
+        tail_repair: true,
+        harq: true,
+        initial_loss_rate: 0.0,
+        tx_gate: Some(c_gate),
+        tx_v2_gate: None,
+        tx_v3_gate: None,
+    }));
+    let mut s_tp = TransportConfig::default();
+    s_tp.fec_config(Some(FecConfig {
+        enabled: true,
+        ..Default::default()
+    }));
+
+    let mut pair = Pair::default();
+    pair.mtu = 1500;
+    let mut c_cfg = client_config();
+    c_cfg.transport_config(Arc::new(c_tp));
+    let mut s_cfg = server_config();
+    s_cfg.transport_config(Arc::new(s_tp));
+    pair.server.set_server_config(Some(Arc::new(s_cfg)));
+    let (client_ch, server_ch) = pair.connect_with(c_cfg);
+    pair.drive();
+    assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1452);
+
+    // Fill the FEC source window with full-MTU symbols before the path MTU shrinks.
+    let s1 = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let payload1 = vec![0x5Au8; 24 * 1024];
+    let mut written = 0;
+    while written < payload1.len() {
+        let n = pair
+            .client_send(client_ch, s1)
+            .write(&payload1[written..])
+            .unwrap();
+        written += n;
+        if n == 0 {
+            pair.drive();
+        }
+    }
+    pair.drive();
+    let before = pair.client_conn_mut(client_ch).stats();
+    assert!(before.fec.tx_active, "client FEC should be active");
+    assert!(before.frame_tx.fec_src > 0);
+    assert!(before.frame_tx.fec_repair > 0);
+    assert_eq!(before.fec.dropped_oversized_repairs, 0);
+
+    // The path now only carries 1200-byte UDP payloads. Sending more full-size FEC sources
+    // triggers MTU black-hole detection and lowers current_mtu after the window is populated.
+    pair.mtu = 1200;
+    let s2 = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let payload2 = vec![0xA5u8; 32 * 1024];
+    let mut written = 0;
+    while written < payload2.len() {
+        let n = pair
+            .client_send(client_ch, s2)
+            .write(&payload2[written..])
+            .unwrap();
+        written += n;
+        if n == 0 {
+            pair.drive();
+        }
+    }
+    pair.drive();
+
+    let c_stats = pair.client_conn_mut(client_ch).stats();
+    let s_stats = pair.server_conn_mut(server_ch).stats();
+    assert!(
+        c_stats.path.black_holes_detected >= 1,
+        "expected black-hole detection to shrink MTU, got {:?}",
+        c_stats.path
+    );
+    assert_eq!(
+        c_stats.fec.dropped_oversized_repairs, 0,
+        "client must not drop oversized repairs after MTU shrink"
+    );
+    assert_eq!(
+        s_stats.fec.dropped_oversized_repairs, 0,
+        "server must not drop oversized repairs after MTU shrink"
+    );
+    assert_eq!(
+        stream_chunks(pair.server_recv(server_ch, s1)).len(),
+        payload1.len()
+    );
+    assert_eq!(
+        stream_chunks(pair.server_recv(server_ch, s2)).len(),
+        payload2.len()
+    );
+}
+
+#[test]
 fn datagram_gso() {
     let _guard = subscribe();
     let mut pair = Pair::default();

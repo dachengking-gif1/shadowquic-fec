@@ -128,12 +128,12 @@ async function refreshAll(){
     document.getElementById("vRec").textContent=localRec+peerRec;
     document.getElementById("vDup").textContent="local "+localRec+" · peer "+peerRec+" · dup "+((stats.suppressed_duplicates??0)+(stats.peer_suppressed_duplicates??0));
     document.getElementById("vBbr").textContent=((stats.total_bbr_bandwidth_bps??0)/1e6).toFixed(1)+" Mbps";
-    document.getElementById("vBbrSub").textContent="max "+((stats.max_bbr_bandwidth_bps??0)/1e6).toFixed(1)+" Mbps · RTT "+(stats.min_rtt_ms??0).toFixed(0)+" ms";
+    document.getElementById("vBbrSub").textContent="max "+((stats.max_bbr_bandwidth_bps??0)/1e6).toFixed(1)+" Mbps · goodput "+((stats.total_goodput_bps??0)/1e6).toFixed(1)+" Mbps · RTT "+(stats.min_rtt_ms??0).toFixed(0)+" ms";
     document.getElementById("vHarq").textContent=stats.harq_cancelled_streams;
     document.getElementById("vCc").textContent="CC suppressed: "+stats.suppressed_congestion_events+" · policer: "+(stats.policer_backoff_events??0);
     document.getElementById("vUdp").textContent=health.udp_loopback_ok?"OK":"FAIL";
     document.getElementById("vUdp").style.color=health.udp_loopback_ok?"var(--green)":"var(--red)";
-    document.getElementById("vDrop").textContent="oversized dropped: "+stats.dropped_oversized_repairs;
+    document.getElementById("vDrop").textContent="oversized dropped: "+stats.dropped_oversized_repairs+" · repair pkt: "+((stats.max_repair_packet_rate??0)*100).toFixed(1)+"% · repair lost: "+((stats.max_repair_loss_rate??0)*100).toFixed(1)+"% ("+(stats.repair_packets_lost??0)+") · eff backoff: "+(stats.efficiency_backoff_events??0);
     const samples=hist.samples||[];
     drawLines("cLoss",[
       {name:"Loss EWMA",color:"#d29922",data:samples.map(x=>+(x.max_loss_ewma*100).toFixed(2))},

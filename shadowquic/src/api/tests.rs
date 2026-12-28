@@ -532,6 +532,11 @@ async fn fec_stats_route_returns_snapshot_and_rejects_post() {
         "dropped_oversized_repairs",
         "suppressed_congestion_events",
         "policer_backoff_events",
+        "repair_packets_lost",
+        "efficiency_backoff_events",
+        "max_repair_packet_rate",
+        "max_repair_loss_rate",
+        "total_goodput_bps",
     ] {
         assert!(body.get(key).is_some(), "missing fec_stats field: {key}");
     }

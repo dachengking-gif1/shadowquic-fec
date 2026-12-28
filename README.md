@@ -12,6 +12,7 @@
    - Cauchy 滑动窗口喷泉码原地修包、尾包保护（`tail-repair`）、交互/大流 QoS 分级调度；
    - 突发丢包自适应交织编码（连续 3 包丢失或 `missing_mask` 触发，FEC v3 按突发长度自动提升 stride 2/3/4、窗口扩至 32，抗连续 12+ 包突发黑洞；FEC v2 保持 stride-2 + 窗口 24 兼容），通过 `EnableFec(3)` 自动协商并回退兼容 `v2`/`v1` 节点；
    - HARQ 早停与重传取消（含单包窗口头恢复反馈修复）、FEC 感知 BBR 误降速抑制、交付率限速器识别退让（Policer Backoff）；
+   - FEC 效率保护：按修复包占比、修复包自身丢包率与有效吞吐动态降低主动冗余，仅保留 HARQ / 尾包修复；精确源符号 MTU 预算与路径 MTU 收缩清理，`FEC_REPAIR` 不再出现超长丢弃；
    - 通过协议协商自动启用，与原版客户端/服务端保持向后兼容。
 2. **双栈 / 多地址主备切换与健康路由（`extra-addrs` + `multi-addr-mode`）**
    - 支持配置 `extra-addrs`（或域名双栈解析）与 `multi-addr-mode`（默认 `failover`：全部连接槽优先走主地址，仅主地址故障/超时时透明切换至备地址热备并在冷却到期后自动回切；可选 `active-active`：多槽并发分流并按丢包与 RTT 评分择优）；
@@ -29,7 +30,7 @@
 6. **双向 FEC 遥测同步、BBR 带宽估算与监控页**
    - 新增私有 1-RTT 帧 `FEC_TELEMETRY`（`0x3ec3`，非 ack-eliciting）双向同步对端 `recovered_packets` / `suppressed_duplicates`；
    - 新增私有 1-RTT 帧 `FEC_V3_ANNOUNCE`（`0x3ec4`，非 ack-eliciting）在 `EnableFec(3)` 协商后启用服务端 v3 发送能力；
-   - `GET /api/v1/fec_stats`、`GET /api/v1/fec_history`（24h 分钟级 1440 点环形缓存）新增对端修包、突发交织计数及 BBR 估算带宽（`total_bbr_bandwidth_bps` / `max_bbr_bandwidth_bps` / `min_rtt_ms`），内置 `GET /fec` 与 Squirrelboard 插件同步展示。
+   - `GET /api/v1/fec_stats`、`GET /api/v1/fec_history`（24h 分钟级 1440 点环形缓存）新增对端修包、突发交织、修复包率/修复包丢失率/有效吞吐（`total_goodput_bps`）与效率退让计数、BBR 估算带宽（`total_bbr_bandwidth_bps` / `max_bbr_bandwidth_bps` / `min_rtt_ms`），内置 `GET /fec` 与 Squirrelboard 插件同步展示。
 7. **交互优先调度与 GF(256) SIMD 加速**
    - 1-RTT 发包按“控制帧 > 交互数据/紧急修复 > 大流数据 > 大流 FEC_REPAIR”分层；新建流前 64 KiB 为交互优先级，小 UDP 数据报（≤600 字节）进入交互队列，大流修复包按有限跳过量穿插发送；
    - GF(256) nibble 查表乘法在 ARM64 上使用 NEON `vqtbl1q_u8`，在 x86_64 上使用运行时检测的 AVX2 `vpshufb`，标量路径保留为回退。

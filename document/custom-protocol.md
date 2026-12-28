@@ -109,7 +109,7 @@ ShadowQUIC 依赖 JLS 在 TLS 1.3 `ClientHello.random`（32 字节）与连接 I
    原生 `quinn` 会把 `Server Initial` 强行补 `0x00` 填满整个 UDP 包，导致握手回包膨胀且结构异于主流 CDN。改造后服务端取消了 `Server Initial` 尾部的零字节填充，在装完真实的 `ACK + ServerHello`（含后量子 `1120` 字节密文）后，直接在**同一个 UDP 数据报**尾部紧挨着粘连 `0xe0` 开头的 `Server Handshake` 加密包，与主流 HTTP/3 服务器回包结构完全一致。
 3. **全流程 1-RTT 包长拟态与去除 `quinn` 暴露参数（`chrome-parrot` / `early_data_jitter`）**
    在客户端（默认 `chrome-parrot: true`）与服务端（默认 `early_data_jitter: true`）双向自动生效，覆盖连接全生命周期：
-   - **轻载 / 尾包分桶填充（零大流开销）**：对不含后续积压数据（`!more_data_pending`）的 1-RTT `STREAM` / `DATAGRAM` 包（覆盖 DNS、聊天消息、小 API 请求、突发尾包，且同时作用于 `FEC_SRC` 与非 FEC 路径，在交互 QoS 分级判定之后执行以免误降级），按拟态桶 `[128, 256, 384, 512, 768, 1024, 1200]` 向上对齐并叠加 `0～23` 字节随机抖动（严格钳制于 `data_max_size` / `fec_cap_abs`，不引发超长修复包丢弃）。持续满载大流与 GSO 批发送保持 `0` 字节额外填充，纯 ACK / `FEC_FEEDBACK` / `FEC_TELEMETRY` 控制小包保持原样不膨胀；非尾包的早期 `offset < 2048` 流保留 `8～64` 字节随机抖动。
+   - **轻载 / 尾包分桶填充（零大流开销）**：对不含后续积压数据（`!more_data_pending`）的 1-RTT `STREAM` / `DATAGRAM` 包（覆盖 DNS、聊天消息、小 API 请求、突发尾包，且同时作用于 `FEC_SRC` 与非 FEC 路径，在交互 QoS 分级判定之后执行以免误降级），按拟态桶 `[128, 256, 384, 512, 768, 1024, 1200]` 向上对齐并叠加 `0～23` 字节随机抖动（严格钳制于 `data_max_size` / 精确源符号预算，不引发超长修复包丢弃）。持续满载大流与 GSO 批发送保持 `0` 字节额外填充，纯 ACK / `FEC_FEEDBACK` / `FEC_TELEMETRY` 控制小包保持原样不膨胀；非尾包的早期 `offset < 2048` 流保留 `8～64` 字节随机抖动。
    - **`FEC_REPAIR` 修复包尺寸伪装**：大体积修复包（帧区 `>= 960` 字节）按约 `60%` 概率补齐至满 MTU、约 `40%` 概率均匀散布于剩余区间，消除与 `FEC_SRC` 之间固定偏移的双峰特征；小体积修复包（`< 960` 字节）与轻载流量复用同一套分桶 + 抖动策略。
    - 服务端同步关闭 `grease_quic_bit` 并移除 `min_ack_delay` 参数。
 
@@ -160,6 +160,8 @@ ShadowQUIC 依赖 JLS 在 TLS 1.3 `ClientHello.random`（32 字节）与连接 I
    - **自适应与固定模式**：`mode: adaptive`（默认）根据物理丢包 EWMA 动态调整冗余率，上限为 `max-redundancy`（`0.0..=0.50`，默认 `0.35`）；大流物理丢包 `>= 2%` 启动、交互/小包 QoS 分级 `>= 0.5%` 启动，低丢包期自动降为 `0%`；`mode: fixed` 使用 `fixed-redundancy`；
    - **HARQ 与 BBR 误降速抑制**：接收端原地恢复丢失源包后立即通过 `FEC_FEEDBACK` 回报；针对孤立单包位于窗口头且 `cumulative_id` 已被推进的情况，`take_feedback` 会最多回退 `16` 个 ID 保留 `recovered_mask`（同时保证后半 `16` 位完整上报活跃空洞），使发送端能及时取消对应 `STREAM` 无用重传并抑制 BBR 误降速；
    - **交付率限速器退让（Policer Backoff）与路径迁移**：检测到发包提速但交付率持平（典型 ISP/云厂商令牌桶限速）时自动温和降低大流冗余（保留交互流保护底线），并在路径迁移时重置 RTT 基线与清理超长待发修复包。
+   - **FEC 效率保护（Efficiency Guard）**：按测量周期记录修复包占比、`FEC_REPAIR` 自身丢包率与有效吞吐（排除修复包后的交付速率）；当修复包占比继续上升但有效吞吐不升，或修复包自身丢失率达到阈值时，逐级降低自适应大流主动冗余（`1.0 → 0.5 → 0.25 → 0`），保留 HARQ 与尾包修复兜底；链路恢复低丢包或有效吞吐明显改善后逐步恢复，交互流冗余不受该退让影响。
+   - **精确 MTU 帧预算与路径 MTU 收缩清理**：按当前 1-RTT 帧空间与最坏 `FEC_REPAIR` 头长度精确计算源符号最大原始负载，生成的修复帧必然落在 MTU 帧预算内；当路径 MTU 因黑洞检测或对端 `max_udp_payload_size` 收缩时，主动清理队列中已超限的修复帧并裁剪无法再被预算内修复覆盖的旧源符号窗口，`dropped_oversized_repairs` 保持为 `0`。
 3. **高丢包 GSO 稳定性加固**
    - `FEC_SRC` 源包符号推迟至 `PacketBuilder::finish_with_fec`（全部填充完成后、加密前）按最终明文精确编码；
    - GSO 组批遇到短于 `segment_size` 的 `FEC_SRC` 包时提前截断批次，避免尾随补零；

@@ -241,6 +241,7 @@ impl PacketBuilder {
             retransmits: sent.retransmits,
             stream_frames: sent.stream_frames,
             fec_source_id: sent.fec_source_id,
+            fec_repair: sent.fec_repair,
         };
 
         conn.path

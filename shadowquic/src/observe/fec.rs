@@ -36,6 +36,11 @@ pub struct FecStatsSnapshot {
     pub peer_suppressed_duplicates: u64,
     pub burst_interleave_repairs: u64,
     pub burst_events: u64,
+    pub repair_packets_lost: u64,
+    pub efficiency_backoff_events: u64,
+    pub max_repair_packet_rate: f32,
+    pub max_repair_loss_rate: f32,
+    pub total_goodput_bps: u64,
     pub total_bbr_bandwidth_bps: u64,
     pub max_bbr_bandwidth_bps: u64,
     pub min_rtt_ms: f32,
@@ -57,6 +62,9 @@ pub struct FecHistorySample {
     pub policer_backoff_delta: u64,
     pub peer_recovered_delta: u64,
     pub burst_interleave_delta: u64,
+    pub repair_lost_delta: u64,
+    pub efficiency_backoff_delta: u64,
+    pub total_goodput_bps: u64,
     pub total_bbr_bandwidth_bps: u64,
 }
 
@@ -88,6 +96,8 @@ mod inner {
         peer_suppressed_duplicates: u64,
         burst_interleave_repairs: u64,
         burst_events: u64,
+        repair_packets_lost: u64,
+        efficiency_backoff_events: u64,
     }
 
     impl ClosedFecTotals {
@@ -108,6 +118,8 @@ mod inner {
             self.peer_suppressed_duplicates += s.fec.peer_suppressed_duplicates;
             self.burst_interleave_repairs += s.fec.burst_interleave_repairs;
             self.burst_events += s.fec.burst_events;
+            self.repair_packets_lost += s.fec.repair_packets_lost;
+            self.efficiency_backoff_events += s.fec.efficiency_backoff_events;
         }
     }
 
@@ -143,6 +155,11 @@ mod inner {
                 peer_suppressed_duplicates: self.closed.peer_suppressed_duplicates,
                 burst_interleave_repairs: self.closed.burst_interleave_repairs,
                 burst_events: self.closed.burst_events,
+                repair_packets_lost: self.closed.repair_packets_lost,
+                efficiency_backoff_events: self.closed.efficiency_backoff_events,
+                max_repair_packet_rate: 0.0,
+                max_repair_loss_rate: 0.0,
+                total_goodput_bps: 0,
                 total_bbr_bandwidth_bps: 0,
                 max_bbr_bandwidth_bps: 0,
                 min_rtt_ms: 0.0,
@@ -186,6 +203,17 @@ mod inner {
                 out.peer_suppressed_duplicates += s.fec.peer_suppressed_duplicates;
                 out.burst_interleave_repairs += s.fec.burst_interleave_repairs;
                 out.burst_events += s.fec.burst_events;
+                out.repair_packets_lost += s.fec.repair_packets_lost;
+                out.efficiency_backoff_events += s.fec.efficiency_backoff_events;
+                if s.fec.repair_packet_rate > out.max_repair_packet_rate {
+                    out.max_repair_packet_rate = s.fec.repair_packet_rate;
+                }
+                if s.fec.repair_loss_rate > out.max_repair_loss_rate {
+                    out.max_repair_loss_rate = s.fec.repair_loss_rate;
+                }
+                out.total_goodput_bps = out
+                    .total_goodput_bps
+                    .saturating_add(s.fec.effective_goodput_bps);
             }
             if min_rtt.is_finite() {
                 out.min_rtt_ms = min_rtt;
@@ -261,6 +289,13 @@ mod inner {
                 burst_interleave_delta: cur
                     .burst_interleave_repairs
                     .saturating_sub(prev.burst_interleave_repairs),
+                repair_lost_delta: cur
+                    .repair_packets_lost
+                    .saturating_sub(prev.repair_packets_lost),
+                efficiency_backoff_delta: cur
+                    .efficiency_backoff_events
+                    .saturating_sub(prev.efficiency_backoff_events),
+                total_goodput_bps: cur.total_goodput_bps,
                 total_bbr_bandwidth_bps: cur.total_bbr_bandwidth_bps,
             }
         } else {
@@ -270,6 +305,7 @@ mod inner {
                 active_fec_connections: cur.active_fec_connections,
                 max_loss_ewma: cur.max_loss_ewma,
                 max_target_redundancy: cur.max_target_redundancy,
+                total_goodput_bps: cur.total_goodput_bps,
                 total_bbr_bandwidth_bps: cur.total_bbr_bandwidth_bps,
                 ..FecHistorySample::default()
             }
