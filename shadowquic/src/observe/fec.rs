@@ -13,9 +13,32 @@ pub fn uptime_secs() -> u64 {
     STARTED.get_or_init(Instant::now).elapsed().as_secs()
 }
 
+/// Settled source IDs and STREAM repairs, for one receive direction.
+#[derive(Debug, Default, Clone, Copy, Serialize)]
+pub struct DeliveryMetrics {
+    pub finalized_sources: u64,
+    pub residual_sources: u64,
+    pub recovered_stream_sources: u64,
+    pub timely_stream_sources: u64,
+    pub residual_loss_rate: Option<f64>,
+    pub timely_repair_rate: Option<f64>,
+}
+
+/// Counts are cumulative in snapshots and interval deltas in history.
+#[derive(Debug, Default, Clone, Copy, Serialize)]
+pub struct FecMetrics {
+    pub local: DeliveryMetrics,
+    pub peer: DeliveryMetrics,
+    pub udp_tx_bytes: u64,
+    pub fec_overhead_tx_bytes: u64,
+    pub fec_repair_tx_bytes: u64,
+    pub overhead_rate: Option<f64>,
+}
+
 /// Aggregated FEC + HARQ counters exposed by `GET /api/v1/fec_stats`.
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct FecStatsSnapshot {
+    pub metrics: FecMetrics,
     pub active_connections: usize,
     pub active_fec_connections: usize,
     pub max_loss_ewma: f32,
@@ -50,6 +73,7 @@ pub struct FecStatsSnapshot {
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct FecHistorySample {
     pub ts_unix: u64,
+    pub metrics: FecMetrics,
     pub active_connections: usize,
     pub active_fec_connections: usize,
     pub max_loss_ewma: f32,
@@ -76,10 +100,85 @@ mod inner {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use super::{FecHistorySample, FecStatsSnapshot, MAX_HISTORY_SAMPLES};
+    use super::{
+        DeliveryMetrics, FecHistorySample, FecMetrics, FecStatsSnapshot, MAX_HISTORY_SAMPLES,
+    };
+
+    fn rate(part: u64, total: u64) -> Option<f64> {
+        (total > 0).then(|| part as f64 / total as f64)
+    }
+
+    impl DeliveryMetrics {
+        fn add(&mut self, d: quinn_proto::FecDelivery) {
+            self.finalized_sources = self.finalized_sources.saturating_add(d.finalized_sources);
+            self.residual_sources = self.residual_sources.saturating_add(d.residual_sources);
+            self.recovered_stream_sources = self
+                .recovered_stream_sources
+                .saturating_add(d.recovered_stream_sources);
+            self.timely_stream_sources = self
+                .timely_stream_sources
+                .saturating_add(d.timely_stream_sources);
+        }
+
+        fn since(self, prev: Self) -> Self {
+            let finalized_sources = self
+                .finalized_sources
+                .saturating_sub(prev.finalized_sources);
+            let residual_sources = self.residual_sources.saturating_sub(prev.residual_sources);
+            let recovered_stream_sources = self
+                .recovered_stream_sources
+                .saturating_sub(prev.recovered_stream_sources);
+            let timely_stream_sources = self
+                .timely_stream_sources
+                .saturating_sub(prev.timely_stream_sources);
+            Self {
+                finalized_sources,
+                residual_sources,
+                recovered_stream_sources,
+                timely_stream_sources,
+                residual_loss_rate: rate(residual_sources, finalized_sources),
+                timely_repair_rate: rate(timely_stream_sources, recovered_stream_sources),
+            }
+        }
+    }
+
+    impl FecMetrics {
+        fn add_conn(&mut self, s: &quinn::ConnectionStats) {
+            self.local.add(s.fec.delivery);
+            if let Some(peer) = s.fec.peer_delivery {
+                self.peer.add(peer);
+            }
+            self.udp_tx_bytes = self.udp_tx_bytes.saturating_add(s.udp_tx.bytes);
+            self.fec_overhead_tx_bytes = self
+                .fec_overhead_tx_bytes
+                .saturating_add(s.frame_tx.fec_overhead_bytes);
+            self.fec_repair_tx_bytes = self
+                .fec_repair_tx_bytes
+                .saturating_add(s.frame_tx.fec_repair_bytes);
+        }
+
+        // Divide only after summing connections and subtracting the interval baseline.
+        fn since(self, prev: Self) -> Self {
+            let udp_tx_bytes = self.udp_tx_bytes.saturating_sub(prev.udp_tx_bytes);
+            let fec_overhead_tx_bytes = self
+                .fec_overhead_tx_bytes
+                .saturating_sub(prev.fec_overhead_tx_bytes);
+            Self {
+                local: self.local.since(prev.local),
+                peer: self.peer.since(prev.peer),
+                udp_tx_bytes,
+                fec_overhead_tx_bytes,
+                fec_repair_tx_bytes: self
+                    .fec_repair_tx_bytes
+                    .saturating_sub(prev.fec_repair_tx_bytes),
+                overhead_rate: rate(fec_overhead_tx_bytes, udp_tx_bytes),
+            }
+        }
+    }
 
     #[derive(Default)]
     struct ClosedFecTotals {
+        metrics: FecMetrics,
         fec_src_tx: u64,
         fec_repair_tx: u64,
         fec_feedback_tx: u64,
@@ -102,6 +201,7 @@ mod inner {
 
     impl ClosedFecTotals {
         fn add_conn(&mut self, s: &quinn::ConnectionStats) {
+            self.metrics.add_conn(s);
             self.fec_src_tx += s.frame_tx.fec_src;
             self.fec_repair_tx += s.frame_tx.fec_repair;
             self.fec_feedback_tx += s.frame_tx.fec_feedback;
@@ -135,6 +235,7 @@ mod inner {
     impl RegistryState {
         fn build_snapshot(&self) -> FecStatsSnapshot {
             let mut out = FecStatsSnapshot {
+                metrics: self.closed.metrics,
                 active_connections: self.active.len(),
                 active_fec_connections: 0,
                 max_loss_ewma: 0.0,
@@ -167,6 +268,7 @@ mod inner {
             let mut min_rtt = f32::INFINITY;
             for conn in self.active.values() {
                 let s = conn.stats();
+                out.metrics.add_conn(&s);
                 if s.fec.tx_active || s.frame_rx.fec_src > 0 {
                     out.active_fec_connections += 1;
                 }
@@ -215,11 +317,55 @@ mod inner {
                     .total_goodput_bps
                     .saturating_add(s.fec.effective_goodput_bps);
             }
+            out.metrics = out.metrics.since(FecMetrics::default());
             if min_rtt.is_finite() {
                 out.min_rtt_ms = min_rtt;
             }
             out
         }
+    }
+
+    #[test]
+    fn delivery_metrics_use_weighted_counts_and_interval_deltas() {
+        let mut registry = RegistryState::default();
+        let mut conn = quinn::ConnectionStats::default();
+        conn.udp_tx.bytes = 100;
+        conn.frame_tx.fec_overhead_bytes = 10;
+        conn.frame_tx.fec_repair_bytes = 7;
+        conn.fec.delivery.finalized_sources = 100;
+        registry.closed.add_conn(&conn);
+        let legacy = registry.build_snapshot().metrics;
+        assert_eq!(legacy.peer.residual_loss_rate, None);
+        assert_eq!(legacy.local.residual_loss_rate, Some(0.0));
+        assert_eq!(legacy.local.timely_repair_rate, None);
+        conn.fec.peer_delivery = Some(quinn_proto::FecDelivery {
+            finalized_sources: 80,
+            residual_sources: 8,
+            recovered_stream_sources: 8,
+            timely_stream_sources: 5,
+        });
+        registry.closed.add_conn(&conn);
+        let prev = registry.build_snapshot().metrics;
+        conn.fec.peer_delivery = Some(quinn_proto::FecDelivery {
+            finalized_sources: 20,
+            residual_sources: 0,
+            recovered_stream_sources: 2,
+            timely_stream_sources: 2,
+        });
+        conn.udp_tx.bytes = 300;
+        conn.frame_tx.fec_overhead_bytes = 60;
+        registry.closed.add_conn(&conn);
+        let cur = registry.build_snapshot().metrics;
+        assert_eq!(cur.peer.residual_loss_rate, Some(0.08));
+        assert_eq!(cur.peer.timely_repair_rate, Some(0.7));
+        assert_eq!(cur.overhead_rate, Some(0.16));
+        let interval = cur.since(prev);
+        assert_eq!(interval.peer.residual_loss_rate, Some(0.0));
+        assert_eq!(interval.peer.timely_repair_rate, Some(1.0));
+        assert_eq!(interval.overhead_rate, Some(0.2));
+        assert_eq!(interval.fec_repair_tx_bytes, 7);
+        assert_eq!(cur.since(cur).overhead_rate, None);
+        assert_eq!(cur.since(cur).peer.timely_repair_rate, None);
     }
 
     fn registry() -> &'static Mutex<RegistryState> {
@@ -271,6 +417,7 @@ mod inner {
                 active_fec_connections: cur.active_fec_connections,
                 max_loss_ewma: cur.max_loss_ewma,
                 max_target_redundancy: cur.max_target_redundancy,
+                metrics: cur.metrics.since(prev.metrics),
                 fec_src_tx_delta: cur.fec_src_tx.saturating_sub(prev.fec_src_tx),
                 fec_repair_tx_delta: cur.fec_repair_tx.saturating_sub(prev.fec_repair_tx),
                 recovered_delta: cur.recovered_packets.saturating_sub(prev.recovered_packets),

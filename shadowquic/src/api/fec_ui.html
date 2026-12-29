@@ -46,6 +46,9 @@ canvas{width:100%;height:220px;display:block;margin-top:8px}
   <div class="card"><div class="label">Physical Loss EWMA</div><div id="vLoss" class="val" style="color:var(--amber)">-</div><div class="sub">real-time max</div></div>
   <div class="card"><div class="label">Adaptive Redundancy</div><div id="vRed" class="val" style="color:var(--blue)">-</div><div id="vBurst" class="sub">interleave: -</div></div>
   <div class="card"><div class="label">Recovered Packets</div><div id="vRec" class="val" style="color:var(--green)">-</div><div id="vDup" class="sub">local / peer / dup</div></div>
+  <div class="card" title="Sources still missing when the receiver closes its decoding window. Not application loss."><div class="label">Residual Loss · Peer ↓</div><div id="vResidual" class="val" style="color:var(--amber)">-</div><div id="vResidualSub" class="sub"></div></div>
+  <div class="card" title="Recovered STREAM sources delivering at least one previously unseen byte."><div class="label">Timely Repair · Peer ↓</div><div id="vTimely" class="val" style="color:var(--green)">-</div><div id="vTimelySub" class="sub"></div></div>
+  <div class="card" title="Encoded FEC frame bytes divided by outgoing UDP payload bytes."><div class="label">FEC Byte Overhead · TX</div><div id="vOverhead" class="val" style="color:var(--blue)">-</div><div id="vOverheadSub" class="sub"></div></div>
   <div class="card"><div class="label">BBR Bandwidth Est.</div><div id="vBbr" class="val" style="color:#58a6ff">-</div><div id="vBbrSub" class="sub">max: - · RTT: -</div></div>
   <div class="card"><div class="label">HARQ Cancelled</div><div id="vHarq" class="val" style="color:var(--purple)">-</div><div id="vCc" class="sub">CC suppressed: -</div></div>
   <div class="card"><div class="label">Loopback UDP Self-Check</div><div id="vUdp" class="val">-</div><div id="vDrop" class="sub">oversized dropped: -</div></div>
@@ -58,6 +61,14 @@ canvas{width:100%;height:220px;display:block;margin-top:8px}
   <div class="card">
     <div class="label">24h Recovered / HARQ Cancelled / CC Suppressed (per min)</div>
     <canvas id="cRec" width="600" height="220"></canvas>
+  </div>
+  <div class="card">
+    <div class="label">24h Residual Loss &amp; TX Byte Overhead · per minute</div>
+    <canvas id="cResidual" width="600" height="220"></canvas>
+  </div>
+  <div class="card">
+    <div class="label">24h Timely STREAM Repair · per minute</div>
+    <canvas id="cTimely" width="600" height="220"></canvas>
   </div>
 </div>
 <script>
@@ -92,11 +103,16 @@ function drawLines(id,series,maxFloor,unit){
   }
   const n=Math.max(1,series[0]?.data.length||0);
   if(n<2){ctx.fillText("Waiting for history samples…",pad.l+10,pad.t+ph/2);return;}
+  if(!series.some(s=>s.data.some(Number.isFinite))){ctx.fillText("No data for this interval",pad.l+10,pad.t+ph/2);return;}
   for(const s of series){
-    ctx.strokeStyle=s.color;ctx.lineWidth=2;ctx.beginPath();
+    ctx.strokeStyle=s.color;ctx.fillStyle=s.color;ctx.lineWidth=2;ctx.beginPath();
+    let connected=false;
     s.data.forEach((v,i)=>{
+      if(!Number.isFinite(v)){connected=false;return;}
       const x=pad.l+pw*(i/(n-1)),y=pad.t+ph*(1-v/ymax);
-      if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+      if(connected)ctx.lineTo(x,y);
+      else {ctx.moveTo(x,y);ctx.fillRect(x-1,y-1,2,2);}
+      connected=true;
     });
     ctx.stroke();
   }
@@ -106,6 +122,19 @@ function drawLines(id,series,maxFloor,unit){
     ctx.fillStyle="#c9d1d9";ctx.fillText(s.name,lx+14,H-8);
     lx+=ctx.measureText(s.name).width+28;
   }
+}
+const percent = v => Number.isFinite(v) ? v*100 : null;
+const fmtRate = v => Number.isFinite(v) ? percent(v).toFixed(2)+"%" : "No data";
+function updateMetrics(metrics={}){
+  const peer=metrics.peer||{}, local=metrics.local||{};
+  const count = (a,b) => b ? a.toLocaleString()+" / "+b.toLocaleString() : "No data";
+  const show = (id,value,detail) => {
+    document.getElementById(id).textContent=fmtRate(value);
+    document.getElementById(id+"Sub").textContent=detail;
+  };
+  show("vResidual",peer.residual_loss_rate,"Missing / settled: "+count(peer.residual_sources,peer.finalized_sources)+" · local ↑ "+fmtRate(local.residual_loss_rate));
+  show("vTimely",peer.timely_repair_rate,"New / recovered: "+count(peer.timely_stream_sources,peer.recovered_stream_sources)+" · local ↑ "+fmtRate(local.timely_repair_rate));
+  show("vOverhead",metrics.overhead_rate,"FEC / UDP bytes: "+count(metrics.fec_overhead_tx_bytes,metrics.udp_tx_bytes));
 }
 async function refreshAll(){
   const err=document.getElementById("errMsg");
@@ -134,7 +163,17 @@ async function refreshAll(){
     document.getElementById("vUdp").textContent=health.udp_loopback_ok?"OK":"FAIL";
     document.getElementById("vUdp").style.color=health.udp_loopback_ok?"var(--green)":"var(--red)";
     document.getElementById("vDrop").textContent="oversized dropped: "+stats.dropped_oversized_repairs+" · repair pkt: "+((stats.max_repair_packet_rate??0)*100).toFixed(1)+"% · repair lost: "+((stats.max_repair_loss_rate??0)*100).toFixed(1)+"% ("+(stats.repair_packets_lost??0)+") · eff backoff: "+(stats.efficiency_backoff_events??0);
+    updateMetrics(stats.metrics);
     const samples=hist.samples||[];
+    drawLines("cResidual",[
+      {name:"Peer ↓ residual",color:"#d29922",data:samples.map(x=>percent(x.metrics?.peer?.residual_loss_rate))},
+      {name:"Local ↑ residual",color:"#e879f9",data:samples.map(x=>percent(x.metrics?.local?.residual_loss_rate))},
+      {name:"TX overhead",color:"#58a6ff",data:samples.map(x=>percent(x.metrics?.overhead_rate))}
+    ],1,"%");
+    drawLines("cTimely",[
+      {name:"Peer ↓ timely",color:"#34d399",data:samples.map(x=>percent(x.metrics?.peer?.timely_repair_rate))},
+      {name:"Local ↑ timely",color:"#38bdf8",data:samples.map(x=>percent(x.metrics?.local?.timely_repair_rate))}
+    ],100,"%");
     drawLines("cLoss",[
       {name:"Loss EWMA",color:"#d29922",data:samples.map(x=>+(x.max_loss_ewma*100).toFixed(2))},
       {name:"Redundancy",color:"#58a6ff",data:samples.map(x=>+(x.max_target_redundancy*100).toFixed(2))}

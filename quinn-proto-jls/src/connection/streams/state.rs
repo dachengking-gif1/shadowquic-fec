@@ -305,13 +305,22 @@ impl StreamsState {
         self.data_blocked_limit = None;
     }
 
-    /// Process incoming stream frame
-    ///
-    /// If successful, returns whether a `MAX_DATA` frame needs to be transmitted
+    /// Process incoming stream frame and return whether to transmit `MAX_DATA`.
     pub(crate) fn received(
         &mut self,
         frame: frame::Stream,
         payload_len: usize,
+    ) -> Result<ShouldTransmit, TransportError> {
+        self.received_with_delivery(frame, payload_len, None)
+    }
+
+    /// For repairs, mark the source timely if any stream byte is new. Check
+    /// after opening remote streams, but before inserting into the assembler.
+    pub(crate) fn received_with_delivery(
+        &mut self,
+        frame: frame::Stream,
+        payload_len: usize,
+        timely: Option<&mut bool>,
     ) -> Result<ShouldTransmit, TransportError> {
         let id = frame.id;
         self.validate_receive_id(id).inspect_err(|_| {
@@ -334,6 +343,12 @@ impl StreamsState {
             return Ok(ShouldTransmit(false));
         }
 
+        if let Some(timely) = timely
+            && !*timely
+            && !rs.stopped
+        {
+            *timely = rs.assembler.has_gap(frame.offset, frame.data.len());
+        }
         let (new_bytes, closed) =
             rs.ingest(frame, payload_len, self.data_recvd, self.local_max_data)?;
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
@@ -1160,6 +1175,29 @@ mod tests {
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
         )
+    }
+
+    #[test]
+    fn recovered_stream_distinguishes_new_bytes_from_retransmissions() {
+        let mut server = make(Side::Server);
+        let id = StreamId::new(Side::Client, Dir::Uni, 0);
+        let mut repair = |offset| {
+            let mut timely = false;
+            let frame = frame::Stream {
+                id,
+                offset,
+                fin: false,
+                data: Bytes::from_static(b"aaa"),
+            };
+            let _ = server
+                .received_with_delivery(frame, 3, Some(&mut timely))
+                .unwrap();
+            timely
+        };
+        assert!(repair(0)); // First data also opens this remote stream.
+        assert!(!repair(0));
+        assert!(repair(2));
+        assert!(!repair(1));
     }
 
     #[test]

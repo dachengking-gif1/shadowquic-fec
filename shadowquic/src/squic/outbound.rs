@@ -443,17 +443,17 @@ pub async fn send_h3_preface<C: QuicConnection>(sq_conn: &SQConn<C>) -> SResult<
 ///
 /// Returns the negotiated FEC protocol version (`0` = declined, `1` = baseline v1,
 /// `2` = interleaved burst FEC + bidirectional `FEC_TELEMETRY`,
-/// `3` = stride 2/3/4 interleaving + window 32).
+/// `3` = stride 2/3/4 interleaving + window 32, `4` = receiver delivery reports).
 pub async fn negotiate_fec<C: QuicConnection>(sq_conn: &SQConn<C>) -> SResult<u8> {
     let (mut send, mut recv, _id) = sq_conn.open_bi().await?;
     let req = SQReq::SQExtension(SQExtOpcode::Conn(ExtOpcodeConn::EnableFec(
-        crate::msgs::squic::FEC_PROTO_V3,
+        crate::msgs::squic::FEC_PROTO_V4,
     )));
     req.encode(&mut send).await?;
     let resp = Result::<u8, SQExtError>::decode(&mut recv).await?;
     match resp {
         Ok(ver) if ver >= crate::msgs::squic::FEC_PROTO_V1 => {
-            Ok(ver.min(crate::msgs::squic::FEC_PROTO_V3))
+            Ok(ver.min(crate::msgs::squic::FEC_PROTO_V4))
         }
         Err(SQExtError::NotAvailable) => {
             // Backward-compatible fallback for v0.4.9-fec.1 servers supporting only version 1.

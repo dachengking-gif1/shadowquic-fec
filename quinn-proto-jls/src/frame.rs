@@ -139,6 +139,7 @@ frame_types! {
     FEC_FEEDBACK = 0x3ec2,
     FEC_TELEMETRY = 0x3ec3,
     FEC_V3_ANNOUNCE = 0x3ec4,
+    FEC_DELIVERY = 0x3ec5,
     // DATAGRAM
 }
 
@@ -175,6 +176,7 @@ pub(crate) enum Frame {
     FecFeedback(FecFeedback),
     FecTelemetry(FecTelemetry),
     FecV3Announce,
+    FecDelivery(FecDelivery),
 }
 
 impl Frame {
@@ -221,6 +223,7 @@ impl Frame {
             FecFeedback(_) => FrameType::FEC_FEEDBACK,
             FecTelemetry(_) => FrameType::FEC_TELEMETRY,
             FecV3Announce => FrameType::FEC_V3_ANNOUNCE,
+            FecDelivery(_) => FrameType::FEC_DELIVERY,
         }
     }
 
@@ -233,6 +236,7 @@ impl Frame {
                 | Self::FecFeedback(_)
                 | Self::FecTelemetry(_)
                 | Self::FecV3Announce
+                | Self::FecDelivery(_)
         )
     }
 }
@@ -757,6 +761,12 @@ impl Iter {
                 suppressed_duplicates: self.bytes.get_var()?,
             }),
             FrameType::FEC_V3_ANNOUNCE => Frame::FecV3Announce,
+            FrameType::FEC_DELIVERY => Frame::FecDelivery(FecDelivery {
+                finalized_sources: self.bytes.get_var()?,
+                residual_sources: self.bytes.get_var()?,
+                recovered_stream_sources: self.bytes.get_var()?,
+                timely_stream_sources: self.bytes.get_var()?,
+            }),
             _ => {
                 if let Some(s) = ty.stream() {
                     Frame::Stream(Stream {
@@ -1048,7 +1058,36 @@ impl FecFeedback {
     }
 }
 
-/// Compact bidirectional peer FEC telemetry frame (non-ack-eliciting, v2 only).
+/// Cumulative receiver counters reported by FEC v4 clients.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct FecDelivery {
+    /// Source IDs below the decoder's settled prefix boundary.
+    pub finalized_sources: u64,
+    /// Finalized sources still missing when the decoder advanced past them.
+    pub residual_sources: u64,
+    /// Reconstructed sources containing nonempty STREAM data.
+    pub recovered_stream_sources: u64,
+    /// Reconstructed sources contributing at least one previously unseen stream byte.
+    pub timely_stream_sources: u64,
+}
+
+impl FecDelivery {
+    pub(crate) const SIZE_BOUND: usize = 4 + 4 * 8;
+
+    pub(crate) fn encode<W: BufMut>(&self, buf: &mut W) {
+        buf.write(FrameType::FEC_DELIVERY);
+        for n in [
+            self.finalized_sources,
+            self.residual_sources,
+            self.recovered_stream_sources,
+            self.timely_stream_sources,
+        ] {
+            buf.write_var(n.min(VarInt::MAX.into_inner()));
+        }
+    }
+}
+
+/// Compact bidirectional peer FEC telemetry frame (non-ack-eliciting, v2+).
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) struct FecTelemetry {
     pub(crate) recovered_packets: u64,
@@ -1245,6 +1284,20 @@ mod test {
         let decoded = frames(buf);
         assert_eq!(decoded.len(), 1);
         assert_matches!(&decoded[0], Frame::FecTelemetry(t) if t == &tel);
+        assert!(!decoded[0].is_ack_eliciting());
+
+        let delivery = FecDelivery {
+            finalized_sources: VarInt::MAX.into_inner(),
+            residual_sources: 15,
+            recovered_stream_sources: 16384,
+            timely_stream_sources: 90,
+        };
+        let mut buf = Vec::new();
+        delivery.encode(&mut buf);
+        assert!(buf.len() <= FecDelivery::SIZE_BOUND);
+        let decoded = frames(buf);
+        assert_eq!(decoded.len(), 1);
+        assert_matches!(&decoded[0], Frame::FecDelivery(d) if d == &delivery);
         assert!(!decoded[0].is_ack_eliciting());
     }
 

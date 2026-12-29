@@ -345,6 +345,8 @@ impl<C: QuicConnection> SQServerConn<C> {
                 ExtOpcodeConn::EnableFec(version) => {
                     let resp: Result<u8, SQExtError> = if !self.fec_enabled {
                         Err(SQExtError::NotAvailable)
+                    } else if version >= crate::msgs::squic::FEC_PROTO_V4 {
+                        Ok(crate::msgs::squic::FEC_PROTO_V4)
                     } else if version >= crate::msgs::squic::FEC_PROTO_V3 {
                         Ok(crate::msgs::squic::FEC_PROTO_V3)
                     } else if version >= crate::msgs::squic::FEC_PROTO_V2 {

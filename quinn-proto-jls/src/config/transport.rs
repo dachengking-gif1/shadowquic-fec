@@ -60,6 +60,7 @@ pub struct TransportConfig {
     pub(crate) pad_to_mtu: bool,
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
     pub(crate) fec_config: Option<super::FecConfig>,
+    pub(crate) fec_delivery_gate: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) chrome_parrot: bool,
     pub(crate) chrome_initial_rtt_us: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) realistic_server_initial: bool,
@@ -276,6 +277,12 @@ impl TransportConfig {
         self
     }
 
+    /// Allow client delivery reports only after this connection negotiates FEC v4.
+    pub fn fec_delivery_gate(&mut self, gate: Arc<std::sync::atomic::AtomicBool>) -> &mut Self {
+        self.fec_delivery_gate = Some(gate);
+        self
+    }
+
     /// Configure optional 1-RTT GF(256) sliding-window FEC + HARQ.
     pub fn fec_config(&mut self, value: Option<super::FecConfig>) -> &mut Self {
         self.fec_config = value;
@@ -290,7 +297,10 @@ impl TransportConfig {
 
     /// Shared atomic cached RTT (in microseconds) emitted as `google_initial_rtt (0x3127)`
     /// in Chrome Parrot mode when positive.
-    pub fn chrome_initial_rtt_us(&mut self, rtt_us: Arc<std::sync::atomic::AtomicU64>) -> &mut Self {
+    pub fn chrome_initial_rtt_us(
+        &mut self,
+        rtt_us: Arc<std::sync::atomic::AtomicU64>,
+    ) -> &mut Self {
         self.chrome_initial_rtt_us = rtt_us;
         self
     }
@@ -309,10 +319,7 @@ impl TransportConfig {
     }
 
     /// Optional subset of server QUIC Transport Parameters mimicked from `jls-upstream`.
-    pub fn upstream_server_tp_mimic(
-        &mut self,
-        mimic: Option<UpstreamServerTpMimic>,
-    ) -> &mut Self {
+    pub fn upstream_server_tp_mimic(&mut self, mimic: Option<UpstreamServerTpMimic>) -> &mut Self {
         self.upstream_server_tp_mimic = mimic;
         self
     }
@@ -469,6 +476,7 @@ impl Default for TransportConfig {
             pad_to_mtu: false,
             ack_frequency_config: None,
             fec_config: None,
+            fec_delivery_gate: None,
             chrome_parrot: false,
             chrome_initial_rtt_us: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             realistic_server_initial: false,
@@ -514,6 +522,7 @@ impl fmt::Debug for TransportConfig {
             pad_to_mtu,
             ack_frequency_config,
             fec_config,
+            fec_delivery_gate,
             chrome_parrot,
             chrome_initial_rtt_us,
             realistic_server_initial,
@@ -551,6 +560,7 @@ impl fmt::Debug for TransportConfig {
             .field("pad_to_mtu", pad_to_mtu)
             .field("ack_frequency_config", ack_frequency_config)
             .field("fec_config", fec_config)
+            .field("fec_delivery_gate", fec_delivery_gate)
             .field("chrome_parrot", chrome_parrot)
             .field("chrome_initial_rtt_us", chrome_initial_rtt_us)
             .field("realistic_server_initial", realistic_server_initial)

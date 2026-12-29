@@ -10,7 +10,7 @@
 
 1. **1-RTT GF(256) 自适应前向纠错（FEC v2/v3）与 HARQ**
    - Cauchy 滑动窗口喷泉码原地修包、尾包保护（`tail-repair`）、交互/大流 QoS 分级调度；
-   - 突发丢包自适应交织编码（连续 3 包丢失或 `missing_mask` 触发，FEC v3 按突发长度自动提升 stride 2/3/4、窗口扩至 32，抗连续 12+ 包突发黑洞；FEC v2 保持 stride-2 + 窗口 24 兼容），通过 `EnableFec(3)` 自动协商并回退兼容 `v2`/`v1` 节点；
+   - 突发丢包自适应交织编码（连续 3 包丢失或 `missing_mask` 触发，FEC v3 按突发长度自动提升 stride 2/3/4、窗口扩至 32，抗连续 12+ 包突发黑洞；FEC v2 保持 stride-2 + 窗口 24 兼容），通过 `EnableFec(4)` 自动协商并回退兼容 `v3`/`v2`/`v1` 节点；
    - HARQ 早停与重传取消（含单包窗口头恢复反馈修复）、FEC 感知 BBR 误降速抑制、交付率限速器识别退让（Policer Backoff）；
    - FEC 效率保护：按修复包占比、修复包自身丢包率与有效吞吐动态降低主动冗余，仅保留 HARQ / 尾包修复；精确源符号 MTU 预算与路径 MTU 收缩清理，`FEC_REPAIR` 不再出现超长丢弃；
    - 通过协议协商自动启用，与原版客户端/服务端保持向后兼容。
@@ -29,7 +29,8 @@
    - Chrome PQ 指纹、全流程 1-RTT 包长拟态（`FEC_REPAIR` 大包向满 MTU/宽区间对齐消除双峰分布、轻载/尾包按 `[128, 256, 384, 512, 768, 1024, 1200] + 0..23B` 分桶填充，大流 GSO 零额外开销）、连接轮换等（详见 [document/custom-protocol.md](./document/custom-protocol.md)）。
 6. **双向 FEC 遥测同步、BBR 带宽估算与监控页**
    - 新增私有 1-RTT 帧 `FEC_TELEMETRY`（`0x3ec3`，非 ack-eliciting）双向同步对端 `recovered_packets` / `suppressed_duplicates`；
-   - 新增私有 1-RTT 帧 `FEC_V3_ANNOUNCE`（`0x3ec4`，非 ack-eliciting）在 `EnableFec(3)` 协商后启用服务端 v3 发送能力；
+   - 新增私有 1-RTT 帧 `FEC_V3_ANNOUNCE`（`0x3ec4`，非 ack-eliciting）在协商 v3 或更高版本后启用服务端 v3 发送能力；
+   - 内置 `/fec` 面板、REST 接口与分钟历史提供修复后残余丢失率、及时修复率和发送端 FEC 字节开销占比。下行接收统计需两端协商 v4，由客户端通过 `FEC_DELIVERY`（`0x3ec5`）回传；旧版对端或没有样本时对应比率为空。
    - `GET /api/v1/fec_stats`、`GET /api/v1/fec_history`（24h 分钟级 1440 点环形缓存）新增对端修包、突发交织、修复包率/修复包丢失率/有效吞吐（`total_goodput_bps`）与效率退让计数、BBR 估算带宽（`total_bbr_bandwidth_bps` / `max_bbr_bandwidth_bps` / `min_rtt_ms`），内置 `GET /fec` 与 Squirrelboard 插件同步展示。
 7. **交互优先调度与 GF(256) SIMD 加速**
    - 1-RTT 发包按“控制帧 > 交互数据/紧急修复 > 大流数据 > 大流 FEC_REPAIR”分层；新建流前 64 KiB 为交互优先级，大流写入时为普通和交互流保留最多 64 KiB 的本地发送窗口，小 UDP 数据报（≤600 字节）进入交互队列，大流修复包按有限跳过量穿插发送；

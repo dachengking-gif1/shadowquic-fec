@@ -51,7 +51,7 @@ ShadowQUIC 运行在已完成 JLS 鉴权的 QUIC 连接之上，连接内不再�
 - **`OPCODE = 0x01`（连接级扩展 `ExtOpcodeConn`）**
   - `0x00`（`GetConnStats`）：查询对端 QUIC 丢包数、发包数、RTT 与当前路径 MTU。
   - `0x01`（`H3SettingsPreface`，**本次魔改新增**）：连接建立初期在首条双向流上交换仿真 HTTP/3 `SETTINGS` 与 QPACK 控制流序言帧（客户端发送 `23` 字节 Chrome 特征 `SETTINGS`，服务端回复 `20` 字节标准 H3 `SETTINGS`），使连接刚建立时的早期 1-RTT 帧长度和收发时序贴合真实浏览器打开网页时的 HTTP/3 控制流行为。
-  - `0x02`（`EnableFec(u8)`，**本次魔改新增**）：协商 1-RTT GF(256) FEC + HARQ 能力（载荷为协议版本号：`3` 支持多级交织 stride 2/3/4、窗口 32 与 `FEC_V3_ANNOUNCE`，`2` 支持突发交织修包与双向 `FEC_TELEMETRY`，`1` 为基础版兼容）。客户端优先发送 `3`，服务端按能力回复 `3/2/1`；若对端只支持 `2` 则自动使用 v2 上限（窗口 24、stride 2）；若对端返回 `NotAvailable` 则回退 v1；若对端未开启 `fec.enabled: true` 或为原版 ShadowQUIC 节点，会自动优雅降级关闭 FEC。
+  - `0x02`（`EnableFec(u8)`，**本次魔改新增**）：协商 1-RTT GF(256) FEC + HARQ 能力（载荷为协议版本号：`4` 在 v3 基础上支持 `FEC_DELIVERY` 接收统计，`3` 支持多级交织 stride 2/3/4、窗口 32 与 `FEC_V3_ANNOUNCE`，`2` 支持突发交织修包与双向 `FEC_TELEMETRY`，`1` 为基础版兼容）。客户端优先发送 `4`，服务端按能力回复 `4/3/2/1`；若对端只支持 `2` 则自动使用 v2 上限（窗口 24、stride 2）；若对端返回 `NotAvailable` 则回退 v1；若对端未开启 `fec.enabled: true` 或为原版 ShadowQUIC 节点，会自动优雅降级关闭 FEC。
   - `0x03`（`DiagEcho(Vec<u8>)`，**本次魔改新增**）：有界回显诊断扩展，仅由 `shadowquic diag` 使用（单请求上限 64 KiB），用于在真实隧道内测量路径丢包、RTT 和 MTU。
   - `0x04`（`SetDownloadBandwidth(u64)`）：为当前连接设置下行 BBR 软封顶，单位为 bit/s。
   - `0x05`（`JoinDownloadBudget`）：以 `u128` 组 ID 和 `u64` bit/s 加入共享下行预算。服务端按已认证账号查找组，同组各连接须协商相同速率。
@@ -154,7 +154,8 @@ ShadowQUIC 依赖 JLS 在 TLS 1.3 `ClientHello.random`（32 字节）与连接 I
    - `FEC_REPAIR = 0x3ec1`（ack-eliciting）：携带基于 GF(256) Cauchy 系数生成的滑动窗口线性组合修复包（`base_id`、`window_len`、`seed`、`data`）；
    - `FEC_FEEDBACK = 0x3ec2`（non-ack-eliciting）：回传 `cumulative_id`、32 位 `recovered_mask` 与 32 位 `missing_mask`；
    - `FEC_TELEMETRY = 0x3ec3`（non-ack-eliciting，v2+）：同步对端修包/重复抑制计数；
-   - `FEC_V3_ANNOUNCE = 0x3ec4`（non-ack-eliciting，仅 v3 协商后）：客户端在 1-RTT 中宣告服务端可启用 v3 下行交织与窗口 32 解码。
+   - `FEC_V3_ANNOUNCE = 0x3ec4`（non-ack-eliciting，v3+）：客户端在 1-RTT 中宣告服务端可启用 v3 下行交织与窗口 32 解码；
+   - `FEC_DELIVERY = 0x3ec5`（non-ack-eliciting，v4+）：客户端向服务端回传四个按连接累计的 QUIC 变长整数，依次为已结算源包数、结算时仍缺失的源包数、含非空 STREAM 数据的恢复源包数、其中至少补入一个新字节的源包数。只在计数变化后搭载已有 1-RTT 包，两次报告至少间隔 2 秒；丢失的报告可由后续累计值补齐，空闲或关闭前的最后一段可能尚未上报。此帧不参与编码或重传决策。
 2. **编码、调度与拥塞保护**
    - **滑动窗口与尾包保护**：`window-size` 支持 `2..=32`（默认 `16`；v2 对端自动钳制到 `24`，超过 24 需协商 FEC v3），`tail-repair: true` 在突发队列排空时补发尾包修复帧；
    - **多级自适应交织（FEC v3）**：连续丢包长度 3–5 使用 stride 2，6–8 使用 stride 3，≥9 使用 stride 4；交织时窗口自动扩展到 32，并保持较长的突发记忆（64/96/128 个 ACK）以覆盖下一次突发；客户端通过 `FEC_V3_ANNOUNCE`（`0x3ec4`，非 ack-eliciting）在协商 v3 后宣告能力，使服务端下行也启用 v3；对 v2 节点始终只发送 stride 2。

@@ -324,17 +324,20 @@ impl ShadowQuicClient {
         fec_tx_gate: Arc<AtomicBool>,
         fec_v2_gate: Arc<AtomicBool>,
         fec_v3_gate: Arc<AtomicBool>,
+        delivery_gate: Arc<AtomicBool>,
     ) -> Result<EndClient, SError> {
         let initial_loss_rate = self.cached_loss_ppm.load(Relaxed) as f32 / 1_000_000.0;
         let mut slot_cfg = self.client_cfg.clone();
-        slot_cfg.transport_config(Arc::new(gen_client_transport_config(
+        let mut transport = gen_client_transport_config(
             &self.config,
             self.cached_rtt_us.clone(),
             fec_tx_gate,
             fec_v2_gate,
             fec_v3_gate,
             initial_loss_rate,
-        )));
+        );
+        transport.fec_delivery_gate(delivery_gate);
+        slot_cfg.transport_config(Arc::new(transport));
         EndClient::new_with_client_cfg(&self.config, slot_cfg, self.socket_factory.clone()).await
     }
 
@@ -375,11 +378,13 @@ impl ShadowQuicClient {
             let fec_tx_gate = Arc::new(AtomicBool::new(false));
             let fec_v2_gate = Arc::new(AtomicBool::new(false));
             let fec_v3_gate = Arc::new(AtomicBool::new(false));
+            let delivery_gate = Arc::new(AtomicBool::new(false));
             let endpoint = match self
                 .init_slot_endpoint(
                     fec_tx_gate.clone(),
                     fec_v2_gate.clone(),
                     fec_v3_gate.clone(),
+                    delivery_gate.clone(),
                 )
                 .await
             {
@@ -671,12 +676,13 @@ impl ShadowQuicClient {
                         };
                         match res {
                             Ok(ver) if ver >= crate::msgs::squic::FEC_PROTO_V3 => {
+                                delivery_gate.store(ver >= crate::msgs::squic::FEC_PROTO_V4, Relaxed);
                                 fec_v3.store(true, Relaxed);
                                 fec_v2.store(true, Relaxed);
                                 fec_gate.store(true, Relaxed);
                                 debug!(
                                     version = ver,
-                                    "1-RTT GF(256) FEC v3 enabled (stride 3/4 interleave, window 32, telemetry sync)"
+                                    "1-RTT GF(256) FEC enabled (stride 3/4 interleave, window 32, telemetry sync)"
                                 );
                             }
                             Ok(ver) if ver >= crate::msgs::squic::FEC_PROTO_V2 => {

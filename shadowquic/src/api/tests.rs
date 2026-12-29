@@ -540,6 +540,16 @@ async fn fec_stats_route_returns_snapshot_and_rejects_post() {
     ] {
         assert!(body.get(key).is_some(), "missing fec_stats field: {key}");
     }
+    let metrics = &body["metrics"];
+    assert!(metrics["udp_tx_bytes"].is_u64());
+    assert!(metrics["fec_overhead_tx_bytes"].is_u64());
+    assert!(metrics["fec_repair_tx_bytes"].is_u64());
+    assert!(metrics.get("overhead_rate").is_some());
+    for direction in ["local", "peer"] {
+        assert!(metrics[direction]["finalized_sources"].is_u64());
+        assert!(metrics[direction].get("residual_loss_rate").is_some());
+        assert!(metrics[direction].get("timely_repair_rate").is_some());
+    }
     let (status, body) = call(addr, "POST", "/api/v1/fec_stats", "{}").await;
     assert_eq!(status, 405);
     assert_eq!(body["error"]["code"], "method_not_allowed");
@@ -551,12 +561,18 @@ async fn fec_stats_route_returns_snapshot_and_rejects_post() {
 async fn fec_history_health_and_dashboard_routes_work() {
     let (addr, stop, task) = server(manager(HashMap::new(), HashMap::new())).await;
 
+    crate::observe::fec::record_history_sample();
     let (status, hist) = call(addr, "GET", "/api/v1/fec_history", "").await;
     assert_eq!(status, 200);
     let samples = hist["samples"].as_array().expect("samples array");
-    if let Some(first) = samples.first() {
-        assert!(first.get("policer_backoff_delta").is_some());
-    }
+    let sample = samples.last().expect("recorded history sample");
+    assert!(sample.get("policer_backoff_delta").is_some());
+    assert!(sample["metrics"].get("overhead_rate").is_some());
+    assert!(
+        sample["metrics"]["peer"]
+            .get("timely_repair_rate")
+            .is_some()
+    );
 
     let (status, health) = call(addr, "GET", "/api/v1/health", "").await;
     assert_eq!(status, 200);
@@ -582,6 +598,9 @@ async fn fec_history_health_and_dashboard_routes_work() {
     assert!(raw.starts_with("HTTP/1.1 200 OK"));
     assert!(raw.contains("text/html; charset=utf-8"));
     assert!(raw.contains("ShadowQuic 1-RTT FEC Dashboard"));
+    for id in ["vResidual", "vTimely", "vOverhead", "cResidual", "cTimely"] {
+        assert!(raw.contains(&format!("id=\"{id}\"")));
+    }
 
     stop.send(true).unwrap();
     let _ = task.await.unwrap();

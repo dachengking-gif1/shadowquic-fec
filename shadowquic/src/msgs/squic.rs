@@ -25,6 +25,8 @@ pub const FEC_PROTO_V1: u8 = 1;
 pub const FEC_PROTO_V2: u8 = 2;
 /// FEC protocol version adding multi-level interleaving (stride 2/3/4) and window 32.
 pub const FEC_PROTO_V3: u8 = 3;
+/// Adds receiver delivery counters to v3, without changing the coding algorithm.
+pub const FEC_PROTO_V4: u8 = 4;
 
 #[derive(PartialEq)]
 #[repr(u8)]

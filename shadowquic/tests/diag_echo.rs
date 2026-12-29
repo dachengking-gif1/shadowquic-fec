@@ -23,7 +23,7 @@ async fn free_udp_port() -> std::net::SocketAddr {
 }
 
 #[tokio::test]
-async fn diag_echo_works_and_negotiates_fec_v3() {
+async fn diag_echo_works_and_negotiates_fec_v4() {
     let server_bind = free_udp_port().await;
     let server_cfg = ShadowQuicServerCfg {
         tag: "inbound".into(),
@@ -85,7 +85,10 @@ async fn diag_echo_works_and_negotiates_fec_v3() {
         .await
         .expect("FEC negotiation timed out")
         .expect("FEC negotiation failed");
-    assert_eq!(version, 3, "both sides must negotiate FEC v3");
+    assert_eq!(
+        version, 4,
+        "both sides must negotiate FEC delivery telemetry"
+    );
 
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     let payload = vec![0x5au8; 16 * 1024];

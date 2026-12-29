@@ -4287,7 +4287,9 @@ fn fec_v3_announce_reaches_server_and_enables_gateway_tx() {
     let tx = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let tx_v2 = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let tx_v3 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let delivery = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut c_tp = TransportConfig::default();
+    c_tp.fec_delivery_gate(delivery.clone());
     c_tp.fec_config(Some(FecConfig {
         enabled: true,
         mode: FecMode::Fixed,
@@ -4329,6 +4331,38 @@ fn fec_v3_announce_reaches_server_and_enables_gateway_tx() {
         s_stats.fec.tx_active,
         "server FEC TX must activate from announce"
     );
+    let down = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, down)
+        .write(b"download")
+        .unwrap();
+    pair.server_send(server_ch, down).finish().unwrap();
+    pair.drive();
+    let received = pair.client_conn_mut(client_ch).stats().fec.delivery;
+    assert!(received.finalized_sources > 0);
+    assert_eq!(
+        pair.server_conn_mut(server_ch).stats().fec.peer_delivery,
+        None
+    );
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .stats()
+            .frame_tx
+            .fec_delivery,
+        0
+    );
+
+    // Only a v4 negotiation may enable reports on this connection.
+    delivery.store(true, std::sync::atomic::Ordering::Relaxed);
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+    let server = pair.server_conn_mut(server_ch).stats();
+    assert_eq!(server.fec.peer_delivery, Some(received));
+    assert_eq!(server.frame_rx.fec_delivery, 1);
+    assert_eq!(server.frame_tx.fec_delivery, 0);
+    let client = pair.client_conn_mut(client_ch).stats();
+    assert!(client.frame_tx.fec_repair_bytes > 0);
+    assert!(client.frame_tx.fec_overhead_bytes > client.frame_tx.fec_repair_bytes);
+    assert!(client.frame_tx.fec_overhead_bytes < client.udp_tx.bytes);
 }
 
 #[test]

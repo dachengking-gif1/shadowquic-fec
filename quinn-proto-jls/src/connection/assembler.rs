@@ -56,6 +56,35 @@ impl Assembler {
         Ok(())
     }
 
+    /// Whether a recovered STREAM frame would fill any bytes not already
+    /// received. Only called on repairs; ordered buffers may overlap.
+    pub(super) fn has_gap(&self, offset: u64, len: usize) -> bool {
+        let end = offset.saturating_add(len as u64);
+        if len == 0 {
+            return false;
+        }
+        if end > self.end {
+            return true;
+        }
+        if let State::Unordered { recvd } = &self.state {
+            return !recvd.iter().any(|r| r.start <= offset && r.end >= end);
+        }
+        let mut covered = self.bytes_read.max(offset);
+        if covered >= end {
+            return false;
+        }
+        for buf in &self.data {
+            if buf.offset > covered {
+                break;
+            }
+            covered = covered.max(buf.end());
+            if covered >= end {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Get the the next chunk
     pub(super) fn read(&mut self, max_length: usize, ordered: bool) -> Option<Chunk> {
         while ordered && self.data.front()?.end() <= self.bytes_read {
@@ -403,6 +432,25 @@ mod test {
 
     use super::*;
     use assert_matches::assert_matches;
+
+    #[test]
+    fn repair_gap_ignores_overlaps_and_consumed_bytes() {
+        let mut a = Assembler::new();
+        a.insert(0, Bytes::from_static(b"abc"), 3).unwrap();
+        a.insert(2, Bytes::from_static(b"cde"), 3).unwrap();
+        a.insert(6, Bytes::from_static(b"gh"), 2).unwrap();
+        assert!(!a.has_gap(0, 5));
+        assert!(a.has_gap(2, 6));
+        assert!(!a.has_gap(5, 0));
+        a.read(3, true).unwrap();
+        assert!(!a.has_gap(1, 4));
+        a.ensure_ordering(false).unwrap();
+        while a.read(8, false).is_some() {}
+        assert!(!a.has_gap(6, 2));
+        assert!(a.has_gap(4, 3));
+        a.insert(5, Bytes::from_static(b"f"), 1).unwrap();
+        assert!(!a.has_gap(0, 8));
+    }
 
     #[test]
     fn assemble_ordered() {

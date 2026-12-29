@@ -60,6 +60,11 @@ pub struct FrameStats {
     pub fec_feedback: u64,
     pub fec_telemetry: u64,
     pub fec_v3_announce: u64,
+    pub fec_delivery: u64,
+    /// Encoded FEC frame bytes, including source markers but not protected payload.
+    pub fec_overhead_bytes: u64,
+    /// Encoded FEC_REPAIR frame bytes (a subset of fec_overhead_bytes).
+    pub fec_repair_bytes: u64,
 }
 
 impl FrameStats {
@@ -105,6 +110,7 @@ impl FrameStats {
             Frame::FecFeedback(_) => self.fec_feedback += 1,
             Frame::FecTelemetry(_) => self.fec_telemetry += 1,
             Frame::FecV3Announce => self.fec_v3_announce += 1,
+            Frame::FecDelivery(_) => self.fec_delivery += 1,
         }
     }
 }
@@ -141,6 +147,9 @@ impl std::fmt::Debug for FrameStats {
             .field("FEC_FEEDBACK", &self.fec_feedback)
             .field("FEC_TELEMETRY", &self.fec_telemetry)
             .field("FEC_V3_ANNOUNCE", &self.fec_v3_announce)
+            .field("FEC_DELIVERY", &self.fec_delivery)
+            .field("fec_overhead_bytes", &self.fec_overhead_bytes)
+            .field("fec_repair_bytes", &self.fec_repair_bytes)
             .finish()
     }
 }
@@ -188,6 +197,10 @@ pub struct PathStats {
 #[derive(Debug, Default, Copy, Clone)]
 #[non_exhaustive]
 pub struct FecStats {
+    /// Local decoder delivery counters.
+    pub delivery: crate::FecDelivery,
+    /// Last valid cumulative report from a v4 client, if received.
+    pub peer_delivery: Option<crate::FecDelivery>,
     /// Total source symbols reconstructed from `FEC_REPAIR` frames
     pub recovered_packets: u64,
     /// Total in-flight `STREAM` frame entries whose retransmission was cancelled via `FEC_FEEDBACK`

@@ -194,9 +194,42 @@ currently active connections and totals retained from closed connections:
   "total_goodput_bps": 92000000,
   "total_bbr_bandwidth_bps": 125000000,
   "max_bbr_bandwidth_bps": 80000000,
-  "min_rtt_ms": 172.5
+  "min_rtt_ms": 172.5,
+  "metrics": {
+    "peer": {
+      "finalized_sources": 99000, "residual_sources": 99,
+      "recovered_stream_sources": 100, "timely_stream_sources": 90,
+      "residual_loss_rate": 0.001, "timely_repair_rate": 0.9
+    },
+    "local": {
+      "finalized_sources": 12000, "residual_sources": 0,
+      "recovered_stream_sources": 0, "timely_stream_sources": 0,
+      "residual_loss_rate": 0.0, "timely_repair_rate": null
+    },
+    "udp_tx_bytes": 150000000, "fec_overhead_tx_bytes": 27000000,
+    "fec_repair_tx_bytes": 26400000, "overhead_rate": 0.18
+  }
 }
 ```
+
+`metrics` contains fractions (multiply by 100 for percent), calculated from
+summed counts rather than averages of connection rates. A zero denominator
+returns `null`, not 0. On the server `peer` means download as measured by
+reporting FEC v4 clients only; `local` means upload at the server. Clients
+piggyback changed cumulative counters at most once every two seconds; a lost
+report or idle connection can delay or omit the last update.
+
+- `residual_loss_rate`: sources still missing when the decoder moves past them
+  divided by finalized sources. Unsettled gaps and the unknown tail are not
+  included. This is neither physical packet loss nor application data loss.
+- `timely_repair_rate`: reconstructed sources supplying at least one unseen
+  STREAM byte divided by reconstructed sources with nonempty STREAM data.
+  This excludes DATAGRAM-only and FIN-only sources and does not prove that a
+  retransmission was avoided.
+- `overhead_rate`: encoded FEC frame bytes (source markers, repairs and control)
+  divided by outgoing UDP payload bytes across registered connections. The
+  numerator excludes protected data, unrelated padding and transport headers.
+  Repair frame bytes are also reported separately.
 
 `GET /api/v1/fec_history` returns `{"samples": [...]}` with up to `1440`
 60-second entries (24 hours). Each sample contains:
@@ -205,7 +238,9 @@ currently active connections and totals retained from closed connections:
 `recovered_delta`, `harq_cancelled_delta`, `suppressed_congestion_delta`,
 `policer_backoff_delta`, `peer_recovered_delta`, `burst_interleave_delta`,
 `repair_lost_delta`, `efficiency_backoff_delta`, `total_goodput_bps`, and
-`total_bbr_bandwidth_bps`.
+`total_bbr_bandwidth_bps`. Each sample also includes `metrics` with the same
+structure as above, but counts and rates are based on differences since the
+previous sample. The first sample has no baseline and its rates are `null`.
 
 `GET /api/v1/health` runs a 100 ms local UDP loopback self-check and returns:
 

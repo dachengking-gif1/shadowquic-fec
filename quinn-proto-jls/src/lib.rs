@@ -69,6 +69,7 @@ pub mod crypto;
 mod frame;
 use crate::frame::Frame;
 pub use crate::frame::{ApplicationClose, ConnectionClose, Datagram, FrameType};
+pub use frame::FecDelivery;
 
 mod endpoint;
 pub use crate::endpoint::{

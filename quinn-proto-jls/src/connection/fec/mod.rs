@@ -13,7 +13,7 @@ use bytes::Bytes;
 use crate::{
     Duration, Instant, VarInt,
     config::{FecConfig, FecMode},
-    frame::{FecFeedback, FecRepair, FecTelemetry},
+    frame::{FecDelivery, FecFeedback, FecRepair, FecTelemetry},
 };
 
 pub(super) mod gf256;
@@ -1260,6 +1260,9 @@ impl LinearEquation {
 pub(super) struct FecDecoder {
     window_size: usize,
     cumulative_id: u64,
+    residual_sources: u64,
+    recovered_stream_sources: u64,
+    timely_stream_sources: u64,
     max_seen_id: Option<u64>,
     received: BTreeMap<u64, Vec<u8>>,
     delivered_ids: BTreeSet<u64>,
@@ -1275,6 +1278,9 @@ impl FecDecoder {
         Self {
             window_size: cfg.window_size.clamp(2, MAX_WINDOW_LEN) as usize,
             cumulative_id: 0,
+            residual_sources: 0,
+            recovered_stream_sources: 0,
+            timely_stream_sources: 0,
             max_seen_id: None,
             received: BTreeMap::new(),
             delivered_ids: BTreeSet::new(),
@@ -1441,11 +1447,29 @@ impl FecDecoder {
         recovered
     }
 
+    fn delivery(&self) -> FecDelivery {
+        FecDelivery {
+            finalized_sources: self.cumulative_id,
+            residual_sources: self.residual_sources,
+            recovered_stream_sources: self.recovered_stream_sources,
+            timely_stream_sources: self.timely_stream_sources,
+        }
+    }
+
+    pub(super) fn record_stream_recovery(&mut self, timely: bool) {
+        self.recovered_stream_sources += 1;
+        self.timely_stream_sources += u64::from(timely);
+    }
+
     fn advance_and_prune(&mut self) {
         let span = self.window_size.max(MAX_WINDOW_LEN as usize);
         if let Some(max_seen) = self.max_seen_id {
             let floor = max_seen.saturating_sub((span * 3) as u64);
             if self.cumulative_id < floor {
+                // Only holes that have left the decoder count as residual loss.
+                // Scan retained IDs, never the (possibly very large) gap itself.
+                let delivered = self.delivered_ids.range(self.cumulative_id..floor).count() as u64;
+                self.residual_sources += floor - self.cumulative_id - delivered;
                 self.cumulative_id = floor;
             }
         }
@@ -1541,6 +1565,8 @@ pub(super) struct FecState {
     last_telemetry_sent: Option<Instant>,
     last_telemetry_recovered: u64,
     last_telemetry_suppressed: u64,
+    last_delivery_sent: Option<(Instant, FecDelivery)>,
+    peer_delivery: Option<FecDelivery>,
     peer_recovered_packets: u64,
     peer_suppressed_duplicates: u64,
     pub(super) controller: FecController,
@@ -1574,6 +1600,8 @@ impl FecState {
             last_telemetry_sent: None,
             last_telemetry_recovered: 0,
             last_telemetry_suppressed: 0,
+            last_delivery_sent: None,
+            peer_delivery: None,
             peer_recovered_packets: 0,
             peer_suppressed_duplicates: 0,
             controller: FecController::new(&cfg),
@@ -1687,6 +1715,44 @@ impl FecState {
         self.peer_recovered_packets = self.peer_recovered_packets.max(t.recovered_packets);
         self.peer_suppressed_duplicates =
             self.peer_suppressed_duplicates.max(t.suppressed_duplicates);
+    }
+
+    /// Piggyback delivery even on loss-free links where v2 counters never change.
+    pub(super) fn take_delivery(&mut self, now: Instant) -> Option<FecDelivery> {
+        if !self.is_client || !self.v3_active() {
+            return None;
+        }
+        let current = self.decoder.delivery();
+        if current == FecDelivery::default()
+            || self.last_delivery_sent.is_some_and(|(sent, previous)| {
+                previous == current || now.saturating_duration_since(sent) < TELEMETRY_MIN_INTERVAL
+            })
+        {
+            return None;
+        }
+        self.last_delivery_sent = Some((now, current));
+        Some(current)
+    }
+
+    pub(super) fn on_delivery_received(&mut self, report: FecDelivery) {
+        // Ignore reordered reports and impossible increments, including a
+        // numerator growing faster than its denominator between samples.
+        let prev = self.peer_delivery.unwrap_or_default();
+        let sent = self.encoder.next_source_id();
+        if report.finalized_sources > sent
+            || report.recovered_stream_sources > sent
+            || report.finalized_sources < prev.finalized_sources
+            || report.residual_sources < prev.residual_sources
+            || report.recovered_stream_sources < prev.recovered_stream_sources
+            || report.timely_stream_sources < prev.timely_stream_sources
+            || report.residual_sources - prev.residual_sources
+                > report.finalized_sources - prev.finalized_sources
+            || report.timely_stream_sources - prev.timely_stream_sources
+                > report.recovered_stream_sources - prev.recovered_stream_sources
+        {
+            return;
+        }
+        self.peer_delivery = Some(report);
     }
 
     /// Whether the client still needs to tell the peer that FEC v3 was negotiated.
@@ -1906,6 +1972,8 @@ impl FecState {
 
     pub(super) fn stats(&self) -> super::stats::FecStats {
         super::stats::FecStats {
+            delivery: self.decoder.delivery(),
+            peer_delivery: self.peer_delivery,
             recovered_packets: self.decoder.recovered_packets,
             harq_cancelled_streams: self.harq_cancelled_streams,
             suppressed_duplicates: self.decoder.suppressed_duplicates,
@@ -2707,6 +2775,68 @@ mod tests {
         assert!(server.tx_active());
         assert!(!server.v2_active());
         assert!(!server.can_send_telemetry(now, FecTelemetry::SIZE_BOUND));
+    }
+
+    #[test]
+    fn delivery_settles_only_expired_holes_and_ignores_late_duplicates() {
+        let mut dec = FecDecoder::new(&test_cfg(FecMode::Fixed));
+        for id in [0, 2, 1, 4, 4, 6] {
+            dec.on_source_received(id, Bytes::from_static(b"x"));
+        }
+        assert_eq!(dec.delivery().finalized_sources, 3);
+        assert_eq!(dec.delivery().residual_sources, 0);
+        let jump = u64::from(MAX_WINDOW_LEN) * 3 + 6;
+        dec.on_source_received(jump, Bytes::from_static(b"x"));
+        let settled = dec.delivery();
+        assert_eq!(settled.finalized_sources, 7);
+        assert_eq!(settled.residual_sources, 2);
+        assert!(dec.on_source_received(3, Bytes::from_static(b"x")).0);
+        assert_eq!(dec.delivery(), settled);
+        dec.on_source_received(1 << 40, Bytes::from_static(b"x"));
+        assert_eq!(
+            dec.delivery().finalized_sources - dec.delivery().residual_sources,
+            6
+        );
+    }
+
+    #[test]
+    fn delivery_reports_are_throttled_and_monotone() {
+        let mut cfg = test_cfg(FecMode::Fixed);
+        let enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        cfg.tx_gate = Some(enabled.clone());
+        cfg.tx_v3_gate = Some(enabled);
+        let mut client = FecState::new(Some(&cfg), true);
+        let mut server = FecState::new(Some(&cfg), false);
+        let t = Instant::now();
+        assert_eq!(client.take_delivery(t), None);
+        client
+            .decoder
+            .on_source_received(0, Bytes::from_static(b"x"));
+        let first = client.take_delivery(t).unwrap();
+        assert_eq!(first.finalized_sources, 1);
+        client.decoder.record_stream_recovery(true);
+        client.decoder.record_stream_recovery(false);
+        assert_eq!(client.take_delivery(t), None);
+        let second = client.take_delivery(t + TELEMETRY_MIN_INTERVAL).unwrap();
+        assert_eq!(second.timely_stream_sources, 1);
+        assert_eq!(second.recovered_stream_sources, 2);
+        assert_eq!(client.take_delivery(t + TELEMETRY_MIN_INTERVAL * 2), None);
+        server.encoder.next_source_id = 4;
+        server.on_delivery_received(second);
+        server.on_delivery_received(first);
+        server.on_delivery_received(FecDelivery {
+            residual_sources: 1,
+            ..second
+        });
+        server.on_delivery_received(FecDelivery {
+            timely_stream_sources: 3,
+            ..second
+        });
+        server.on_delivery_received(FecDelivery {
+            finalized_sources: 5,
+            ..second
+        });
+        assert_eq!(server.stats().peer_delivery, Some(second));
     }
 
     #[test]

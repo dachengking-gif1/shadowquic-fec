@@ -3167,6 +3167,7 @@ impl Connection {
                         | Frame::FecFeedback(_)
                         | Frame::FecTelemetry(_)
                         | Frame::FecV3Announce
+                        | Frame::FecDelivery(_)
                 )
             {
                 return Err(TransportError::PROTOCOL_VIOLATION(
@@ -3470,6 +3471,14 @@ impl Connection {
                     }
                     self.fec.on_telemetry_received(t);
                 }
+                Frame::FecDelivery(report) => {
+                    if !self.fec.rx_enabled() || self.side.is_client() {
+                        return Err(TransportError::FRAME_ENCODING_ERROR(
+                            "unexpected FEC_DELIVERY frame",
+                        ));
+                    }
+                    self.fec.on_delivery_received(report);
+                }
                 Frame::FecV3Announce => {
                     if !self.fec.rx_enabled() {
                         return Err(TransportError::FRAME_ENCODING_ERROR(
@@ -3482,7 +3491,7 @@ impl Connection {
         }
 
         for recovered_bytes in recovered_fec_payloads {
-            if let Err(err) = self.process_recovered_fec_payload(recovered_bytes, payload_len) {
+            if let Err(err) = self.process_recovered_fec_payload(recovered_bytes) {
                 warn!(%err, "ignoring malformed recovered FEC payload");
             }
         }
@@ -3660,6 +3669,7 @@ impl Connection {
                 self.stats.frame_tx.handshake_done.saturating_add(1);
         }
 
+        let fec_control_start = buf.len();
         // FEC_FEEDBACK (non-ack-eliciting HARQ feedback) — placed before ACK so the peer
         // cancels recovered streams and suppresses spurious congestion events BEFORE ACK
         // triggers `detect_lost_packets`.
@@ -3699,6 +3709,24 @@ impl Connection {
             sent.fec_telemetry = true;
             self.stats.frame_tx.fec_telemetry += 1;
         }
+
+        // v4 delivery reports ride existing client packets, never arm a timer.
+        if space_id == SpaceId::Data
+            && !is_0rtt
+            && !is_gso_continuation
+            && buf.len() + frame::FecDelivery::SIZE_BOUND <= max_size
+            && self
+                .config
+                .fec_delivery_gate
+                .as_ref()
+                .is_some_and(|gate| gate.load(std::sync::atomic::Ordering::Relaxed))
+            && let Some(report) = self.fec.take_delivery(now)
+        {
+            report.encode(buf);
+            sent.fec_telemetry = true;
+            self.stats.frame_tx.fec_delivery += 1;
+        }
+        self.stats.frame_tx.fec_overhead_bytes += (buf.len() - fec_control_start) as u64;
 
         // PING
         if mem::replace(&mut space.ping_pending, false) {
@@ -3919,7 +3947,11 @@ impl Connection {
                     }
                 };
                 if let Some(repair) = repair {
+                    let start = buf.len();
                     repair.encode(buf);
+                    let bytes = (buf.len() - start) as u64;
+                    self.stats.frame_tx.fec_repair_bytes += bytes;
+                    self.stats.frame_tx.fec_overhead_bytes += bytes;
                     if self.config.chrome_parrot || self.config.early_data_jitter {
                         let cur_frame_len = buf.len().saturating_sub(pre_payload_len);
                         let max_frame_len = max_size.saturating_sub(pre_payload_len);
@@ -4005,7 +4037,7 @@ impl Connection {
             0
         };
         let mut data_max_size = max_size;
-        let mut fec_src_state: Option<(u64, usize, usize)> = None;
+        let mut fec_src_state = None;
         if fec_wrap && max_size > buf.len() + 16 && source_raw_budget >= 8 {
             let pre_fec_src = buf.len();
             if (self.config.chrome_parrot || self.config.early_data_jitter)
@@ -4017,12 +4049,13 @@ impl Connection {
                 buf.resize(buf.len() + pad_len, 0);
             }
             let sid = self.fec.next_source_id();
+            let marker_start = buf.len();
             buf.write(frame::FrameType::FEC_SRC);
             buf.write_var(sid);
             let after_fec_src = buf.len();
             if max_size > after_fec_src + 8 {
                 data_max_size = max_size.min(after_fec_src.saturating_add(source_raw_budget));
-                fec_src_state = Some((sid, pre_fec_src, after_fec_src));
+                fec_src_state = Some((sid, pre_fec_src, marker_start, after_fec_src));
             } else {
                 buf.truncate(pre_fec_src);
             }
@@ -4067,8 +4100,9 @@ impl Connection {
 
             let more_data_pending =
                 self.streams.can_send_stream_data() || self.datagrams.any_outgoing();
-            if let Some((sid, pre_fec_src, after_fec_src)) = fec_src_state {
+            if let Some((sid, pre_fec_src, marker_start, after_fec_src)) = fec_src_state {
                 if buf.len() > after_fec_src {
+                    self.stats.frame_tx.fec_overhead_bytes += (after_fec_src - marker_start) as u64;
                     let is_interactive = interactive_data;
                     let enqueue_tail = !more_data_pending;
                     if (self.config.chrome_parrot || self.config.early_data_jitter) && enqueue_tail
@@ -4658,23 +4692,23 @@ impl Connection {
             || self.fec.has_pending_v3_announce()
     }
 
-    fn process_recovered_fec_payload(
-        &mut self,
-        payload: Bytes,
-        orig_payload_len: usize,
-    ) -> Result<(), TransportError> {
+    fn process_recovered_fec_payload(&mut self, payload: Bytes) -> Result<(), TransportError> {
         if payload.is_empty() {
             return Ok(());
         }
+        let payload_len = payload.len();
+        let mut has_stream_data = false;
+        let mut timely = false;
         let mut frames = frame::Iter::new(payload)?;
         while let Some((result, frame_size)) = frames.next_with_size() {
             let frame = result?;
             match frame {
                 Frame::Padding => continue,
                 Frame::Stream(frame) => {
+                    has_stream_data |= !frame.data.is_empty();
                     if self
                         .streams
-                        .received(frame, orig_payload_len)?
+                        .received_with_delivery(frame, payload_len, Some(&mut timely))?
                         .should_transmit()
                     {
                         self.spaces[SpaceId::Data].pending.max_data = true;
@@ -4712,6 +4746,9 @@ impl Connection {
                 }
                 _ => {}
             }
+        }
+        if has_stream_data {
+            self.fec.decoder.record_stream_recovery(timely);
         }
         Ok(())
     }
