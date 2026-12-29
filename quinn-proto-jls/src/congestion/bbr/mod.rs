@@ -1,6 +1,9 @@
 use std::any::Any;
 use std::fmt::Debug;
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex, OnceLock, Weak,
+    atomic::{AtomicU64, Ordering::Relaxed},
+};
 
 use rand::{RngExt, SeedableRng};
 use rand_pcg::Pcg32;
@@ -9,9 +12,11 @@ use crate::congestion::ControllerMetrics;
 use crate::congestion::bbr::bw_estimation::BandwidthEstimation;
 use crate::congestion::bbr::min_max::MinMax;
 use crate::connection::RttEstimator;
-use crate::{Duration, Instant};
+use crate::{Duration, Instant, StreamId};
 
-use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory};
+use super::{
+    BASE_DATAGRAM_SIZE, Controller, ControllerFactory, SendTiming, SharedPacer, SharedPacerMember,
+};
 
 mod bw_estimation;
 mod min_max;
@@ -58,11 +63,39 @@ pub struct Bbr {
     round_wo_bw_gain: u64,
     ack_aggregation: AckAggregationState,
     random_number_generator: Pcg32,
+    // Shared with snapshots returned by Quinn and with replacement paths in this connection.
+    soft_cap_bps: Arc<AtomicU64>,
+    shared_pacer: Arc<OnceLock<SharedPacerMember>>,
+    send_timing: Arc<OnceLock<Mutex<Weak<SendTiming>>>>,
+    auto_cap_bytes_per_second: Option<u64>,
+    rate_epoch_start: Option<Instant>,
+    rate_epoch_acked: u64,
+    rate_epoch_unlimited_acked: u64,
+    rate_epoch_lost: u64,
+    rate_epoch_prev_delivery: u64,
+    rate_epoch_plateau_count: u8,
 }
 
 impl Bbr {
     /// Construct a state using the given `config` and current time `now`
     pub fn new(config: Arc<BbrConfig>, current_mtu: u16) -> Self {
+        let soft_cap_bps = Arc::new(AtomicU64::new(config.soft_cap_bps.unwrap_or(0)));
+        Self::with_connection_state(
+            config,
+            current_mtu,
+            soft_cap_bps,
+            Arc::default(),
+            Arc::default(),
+        )
+    }
+
+    fn with_connection_state(
+        config: Arc<BbrConfig>,
+        current_mtu: u16,
+        soft_cap_bps: Arc<AtomicU64>,
+        shared_pacer: Arc<OnceLock<SharedPacerMember>>,
+        send_timing: Arc<OnceLock<Mutex<Weak<SendTiming>>>>,
+    ) -> Self {
         let initial_window = config.initial_window;
         Self {
             config,
@@ -99,7 +132,128 @@ impl Bbr {
             round_wo_bw_gain: 0,
             ack_aggregation: AckAggregationState::default(),
             random_number_generator: Pcg32::from_rng(&mut rand::rng()),
+            soft_cap_bps,
+            shared_pacer,
+            send_timing,
+            auto_cap_bytes_per_second: None,
+            rate_epoch_start: None,
+            rate_epoch_acked: 0,
+            rate_epoch_unlimited_acked: 0,
+            rate_epoch_lost: 0,
+            rate_epoch_prev_delivery: 0,
+            rate_epoch_plateau_count: 0,
         }
+    }
+
+    /// Set the connection's outgoing soft cap in bits per second. A controller
+    /// snapshot can update this setting because every path shares the same cap.
+    /// `None` or zero disables both the configured and automatic caps.
+    pub fn set_soft_cap_bps(&self, cap_bps: Option<u64>) {
+        self.soft_cap_bps.store(cap_bps.unwrap_or(0), Relaxed);
+    }
+
+    /// Attach the connection to a shared budget. Its membership lasts for the connection.
+    pub fn set_shared_pacer(&self, pacer: Arc<SharedPacer>) -> bool {
+        self.shared_pacer
+            .get_or_init(|| pacer.join())
+            .belongs_to(&pacer)
+    }
+
+    /// Observe one diagnostic send stream at a time for this connection.
+    pub fn trace_stream_send(&self, stream: StreamId) -> Option<Arc<SendTiming>> {
+        let mut slot = self.send_timing.get_or_init(Mutex::default).lock().unwrap();
+        if slot.strong_count() != 0 {
+            return None;
+        }
+        let timing = Arc::new(SendTiming::new(stream));
+        *slot = Arc::downgrade(&timing);
+        Some(timing)
+    }
+
+    fn soft_cap_enabled(&self) -> bool {
+        self.configured_bandwidth_cap_bps().is_some()
+    }
+
+    fn effective_bandwidth_cap_bytes_per_second(&self) -> Option<u64> {
+        let bps = self.configured_bandwidth_cap_bps()?;
+        let configured = (bps / 8).max(1);
+        Some(
+            self.auto_cap_bytes_per_second
+                .unwrap_or(configured)
+                .min(configured),
+        )
+    }
+
+    fn effective_bandwidth(&self) -> u64 {
+        let raw = self.max_bandwidth.get_estimate();
+        match self.effective_bandwidth_cap_bytes_per_second() {
+            Some(cap) => raw.min(cap),
+            None => raw,
+        }
+    }
+
+    /// Evaluate a delivery-rate epoch and engage/clear the automatic anti-overshoot cap.
+    fn maybe_evaluate_delivery_soft_cap(&mut self, now: Instant) {
+        if !self.soft_cap_enabled() {
+            return;
+        }
+        let Some(start) = self.rate_epoch_start else {
+            return;
+        };
+        let elapsed = now.saturating_duration_since(start);
+        let min_epoch = (self.min_rtt * 2).max(K_SOFT_CAP_EPOCH_MIN);
+        if elapsed < min_epoch {
+            return;
+        }
+        let min_bytes = self.current_mtu.saturating_mul(8);
+        let total = self.rate_epoch_acked.saturating_add(self.rate_epoch_lost);
+        if elapsed > K_SOFT_CAP_EPOCH_GAP
+            || self.rate_epoch_acked < min_bytes
+            || self.rate_epoch_unlimited_acked < min_bytes
+        {
+            if elapsed > K_SOFT_CAP_EPOCH_GAP {
+                self.auto_cap_bytes_per_second = None;
+                self.rate_epoch_prev_delivery = 0;
+                self.rate_epoch_plateau_count = 0;
+            }
+            self.rate_epoch_start = Some(now);
+            self.rate_epoch_acked = 0;
+            self.rate_epoch_unlimited_acked = 0;
+            self.rate_epoch_lost = 0;
+            return;
+        }
+        let secs = elapsed.as_secs_f64().max(0.001);
+        let delivery_rate = (self.rate_epoch_acked as f64 / secs) as u64;
+        let loss_rate = if total > 0 {
+            self.rate_epoch_lost as f64 / total as f64
+        } else {
+            0.0
+        };
+        let prev = self.rate_epoch_prev_delivery;
+        let plateau = prev > 0
+            && delivery_rate as f64 <= prev as f64 * K_SOFT_CAP_PLATEAU_RATIO
+            && delivery_rate as f64 >= prev as f64 * K_SOFT_CAP_PLATEAU_FLOOR_RATIO;
+        if plateau && loss_rate >= K_SOFT_CAP_LOSS_MIN as f64 {
+            self.rate_epoch_plateau_count = self.rate_epoch_plateau_count.saturating_add(1);
+        } else {
+            self.rate_epoch_plateau_count = 0;
+        }
+        if self.rate_epoch_plateau_count >= K_SOFT_CAP_PLATEAU_EPOCHS
+            && delivery_rate > 0
+            && loss_rate >= K_SOFT_CAP_LOSS_MIN as f64
+        {
+            let capped = ((delivery_rate as f64 * K_SOFT_CAP_HEADROOM).round() as u64).max(1);
+            self.auto_cap_bytes_per_second = Some(capped);
+        } else if loss_rate < K_SOFT_CAP_LOSS_CLEAR as f64
+            || (prev > 0 && delivery_rate as f64 > prev as f64 * K_SOFT_CAP_GROWTH_CLEAR_RATIO)
+        {
+            self.auto_cap_bytes_per_second = None;
+        }
+        self.rate_epoch_prev_delivery = delivery_rate;
+        self.rate_epoch_start = Some(now);
+        self.rate_epoch_acked = 0;
+        self.rate_epoch_unlimited_acked = 0;
+        self.rate_epoch_lost = 0;
     }
 
     fn enter_startup_mode(&mut self) {
@@ -262,7 +416,7 @@ impl Bbr {
     }
 
     fn get_target_cwnd(&self, gain: f32) -> u64 {
-        let bw = self.max_bandwidth.get_estimate();
+        let bw = self.effective_bandwidth();
         let bdp = self.min_rtt.as_micros() as u64 * bw;
         let bdpf = bdp as f64;
         let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
@@ -282,11 +436,14 @@ impl Bbr {
     }
 
     fn calculate_pacing_rate(&mut self) {
-        let bw = self.max_bandwidth.get_estimate();
+        let bw = self.effective_bandwidth();
         if bw == 0 {
             return;
         }
-        let target_rate = (bw as f64 * self.pacing_gain as f64) as u64;
+        let mut target_rate = (bw as f64 * self.pacing_gain as f64) as u64;
+        if let Some(cap) = self.effective_bandwidth_cap_bytes_per_second() {
+            target_rate = target_rate.min(cap);
+        }
         if self.is_at_full_bandwidth {
             self.pacing_rate = target_rate;
             return;
@@ -374,7 +531,7 @@ impl Bbr {
             return;
         }
         let target = (self.bw_at_last_round as f64 * K_STARTUP_GROWTH_TARGET as f64) as u64;
-        let bw = self.max_bandwidth.get_estimate();
+        let bw = self.effective_bandwidth();
         if bw >= target {
             self.bw_at_last_round = bw;
             self.round_wo_bw_gain = 0;
@@ -408,6 +565,14 @@ impl Controller for Bbr {
         self.max_bandwidth
             .on_ack(now, sent, bytes, self.round_count, app_limited);
         self.acked_bytes += bytes;
+        if self.soft_cap_enabled() {
+            self.rate_epoch_start.get_or_insert(now);
+            self.rate_epoch_acked = self.rate_epoch_acked.saturating_add(bytes);
+            if !app_limited {
+                self.rate_epoch_unlimited_acked =
+                    self.rate_epoch_unlimited_acked.saturating_add(bytes);
+            }
+        }
         if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
             self.min_rtt = rtt.min();
         }
@@ -456,6 +621,8 @@ impl Controller for Bbr {
 
         self.maybe_enter_or_exit_probe_rtt(now, is_round_start, in_flight, app_limited);
 
+        self.maybe_evaluate_delivery_soft_cap(now);
+
         // After the model is updated, recalculate the pacing rate and congestion window.
         self.calculate_pacing_rate();
         self.calculate_cwnd(bytes_acked, excess_acked);
@@ -467,13 +634,17 @@ impl Controller for Bbr {
 
     fn on_congestion_event(
         &mut self,
-        _now: Instant,
+        now: Instant,
         _sent: Instant,
         _is_persistent_congestion: bool,
         _is_ecn: bool,
         lost_bytes: u64,
     ) {
         self.loss_state.lost_bytes += lost_bytes;
+        if lost_bytes > 0 && self.soft_cap_enabled() {
+            self.rate_epoch_start.get_or_insert(now);
+            self.rate_epoch_lost = self.rate_epoch_lost.saturating_add(lost_bytes);
+        }
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
@@ -493,13 +664,17 @@ impl Controller for Bbr {
     }
 
     fn metrics(&self) -> ControllerMetrics {
-        let bandwidth_estimate = self.max_bandwidth.get_estimate();
+        let raw_estimate = self.max_bandwidth.get_estimate();
+        let cap = self.effective_bandwidth_cap_bytes_per_second();
+        let effective_estimate = cap.map_or(raw_estimate, |cap| raw_estimate.min(cap));
+        let pacing_rate = cap.map_or(self.pacing_rate, |cap| self.pacing_rate.min(cap));
         ControllerMetrics {
             congestion_window: self.window(),
             ssthresh: None,
-            pacing_rate: Some(self.pacing_rate * 8),
-            bandwidth_estimate: (bandwidth_estimate != 0)
-                .then(|| bandwidth_estimate.saturating_mul(8)),
+            pacing_rate: Some(pacing_rate.saturating_mul(8)),
+            bandwidth_estimate: (effective_estimate != 0)
+                .then(|| effective_estimate.saturating_mul(8)),
+            bandwidth_cap_bps: cap.map(|cap| cap.saturating_mul(8)),
         }
     }
 
@@ -511,6 +686,33 @@ impl Controller for Bbr {
         self.config.initial_window
     }
 
+    fn pacing_rate_limit(&self) -> Option<u64> {
+        self.effective_bandwidth_cap_bytes_per_second()
+    }
+
+    fn shared_pacer(&self) -> Option<&SharedPacerMember> {
+        self.shared_pacer.get()
+    }
+
+    fn configured_bandwidth_cap_bps(&self) -> Option<u64> {
+        let cap = self.soft_cap_bps.load(Relaxed);
+        (cap != 0).then_some(cap)
+    }
+
+    fn send_timing(&self) -> Option<Arc<SendTiming>> {
+        self.send_timing.get()?.lock().unwrap().upgrade()
+    }
+
+    fn for_new_path(&self, mtu: u16) -> Option<Box<dyn Controller>> {
+        Some(Box::new(Self::with_connection_state(
+            self.config.clone(),
+            mtu,
+            self.soft_cap_bps.clone(),
+            self.shared_pacer.clone(),
+            self.send_timing.clone(),
+        )))
+    }
+
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
     }
@@ -520,6 +722,7 @@ impl Controller for Bbr {
 #[derive(Debug, Clone)]
 pub struct BbrConfig {
     initial_window: u64,
+    soft_cap_bps: Option<u64>,
 }
 
 impl BbrConfig {
@@ -530,12 +733,23 @@ impl BbrConfig {
         self.initial_window = value;
         self
     }
+
+    /// Configure a soft bandwidth cap in bits per second.
+    ///
+    /// The cap bounds both BBR's internal estimate/window growth and the connection
+    /// pacer and enables automatic adjustment when delivery plateaus with loss.
+    /// `None` leaves both caps disabled.
+    pub fn soft_cap_bps(&mut self, value: Option<u64>) -> &mut Self {
+        self.soft_cap_bps = value;
+        self
+    }
 }
 
 impl Default for BbrConfig {
     fn default() -> Self {
         Self {
             initial_window: K_MAX_INITIAL_CONGESTION_WINDOW * BASE_DATAGRAM_SIZE,
+            soft_cap_bps: None,
         }
     }
 }
@@ -638,8 +852,27 @@ fn calculate_min_window(current_mtu: u64) -> u64 {
     4 * current_mtu
 }
 
-// The gain used for the STARTUP, equal to 2/ln(2).
+/// Gain used for the STARTUP phase, equal to 2/ln(2).
 const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
+
+/// Minimum duration of a delivery-rate measurement epoch for the automatic soft cap.
+const K_SOFT_CAP_EPOCH_MIN: Duration = Duration::from_millis(500);
+/// Loss rate at which a stable delivery plateau enables the automatic soft cap.
+const K_SOFT_CAP_LOSS_MIN: f32 = 0.03;
+/// Loss rate below which an existing automatic soft cap is cleared.
+const K_SOFT_CAP_LOSS_CLEAR: f32 = 0.02;
+/// Maximum delivery-rate growth still considered a plateau.
+const K_SOFT_CAP_PLATEAU_RATIO: f64 = 1.05;
+/// Minimum delivery-rate ratio still considered a plateau (rejects collapse epochs).
+const K_SOFT_CAP_PLATEAU_FLOOR_RATIO: f64 = 0.70;
+/// Consecutive plateau epochs required before activating the automatic soft cap.
+const K_SOFT_CAP_PLATEAU_EPOCHS: u8 = 2;
+/// Headroom above measured stable delivery rate used by the automatic soft cap.
+const K_SOFT_CAP_HEADROOM: f64 = 1.20;
+/// Delivery-rate growth ratio that clears an existing automatic soft cap.
+const K_SOFT_CAP_GROWTH_CLEAR_RATIO: f64 = 1.08;
+/// Idle gap after which automatic soft cap and delivery history are reset.
+const K_SOFT_CAP_EPOCH_GAP: Duration = Duration::from_secs(5);
 // The newly derived CWND gain for STARTUP, 2.
 const K_DERIVED_HIGH_CWNDGAIN: f32 = 2.0;
 // The cycle of gains used during the ProbeBw stage.
@@ -674,5 +907,75 @@ mod tests {
             .on_ack(start + interval * 3, start + interval, 1200, 0, false);
 
         assert_eq!(bbr.metrics().bandwidth_estimate, Some(960_000));
+    }
+
+    #[test]
+    fn configured_soft_cap_limits_pacing_and_metrics() {
+        let mut cfg = BbrConfig::default();
+        cfg.soft_cap_bps(Some(400_000)); // 50 kB/s, below the 960 kB/s raw estimate
+        let mut bbr = Bbr::new(Arc::new(cfg), 1200);
+        assert_eq!(bbr.pacing_rate_limit(), Some(50_000));
+
+        let start = Instant::now();
+        let interval = Duration::from_millis(10);
+        bbr.max_bandwidth.on_sent(start, 1200);
+        bbr.max_bandwidth.on_sent(start + interval, 1200);
+        bbr.max_bandwidth
+            .on_ack(start + interval * 2, start, 1200, 0, false);
+        bbr.max_bandwidth.on_sent(start + interval * 2, 1200);
+        bbr.max_bandwidth
+            .on_ack(start + interval * 3, start + interval, 1200, 0, false);
+
+        let metrics = bbr.metrics();
+        assert_eq!(metrics.bandwidth_estimate, Some(400_000));
+        assert_eq!(metrics.bandwidth_cap_bps, Some(400_000));
+
+        let snapshot = bbr.clone();
+        let replacement = bbr.for_new_path(1400).unwrap();
+        let other_connection = Bbr::new(bbr.config.clone(), 1200);
+        snapshot.set_soft_cap_bps(Some(800_000));
+        assert_eq!(bbr.pacing_rate_limit(), Some(100_000));
+        assert_eq!(replacement.pacing_rate_limit(), Some(100_000));
+        assert_eq!(other_connection.pacing_rate_limit(), Some(50_000));
+        snapshot.set_soft_cap_bps(None);
+        assert_eq!(bbr.pacing_rate_limit(), None);
+        assert_eq!(bbr.metrics().bandwidth_cap_bps, None);
+        assert_eq!(bbr.metrics().bandwidth_estimate, Some(960_000));
+    }
+
+    #[test]
+    fn delivery_plateau_with_loss_engages_and_clears_auto_cap() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        bbr.min_rtt = Duration::from_millis(100);
+        let start = Instant::now();
+        for epoch in 0..3u64 {
+            bbr.rate_epoch_start = Some(start + Duration::from_secs(epoch));
+            bbr.rate_epoch_acked = 1_000_000;
+            bbr.rate_epoch_unlimited_acked = 1_000_000;
+            bbr.rate_epoch_lost = 50_000;
+            bbr.maybe_evaluate_delivery_soft_cap(start + Duration::from_secs(epoch + 1));
+        }
+        assert_eq!(bbr.pacing_rate_limit(), None);
+        assert_eq!(bbr.auto_cap_bytes_per_second, None);
+
+        bbr.set_soft_cap_bps(Some(20_000_000));
+        for epoch in 3..6u64 {
+            bbr.rate_epoch_start = Some(start + Duration::from_secs(epoch));
+            bbr.rate_epoch_acked = 1_000_000;
+            bbr.rate_epoch_unlimited_acked = 1_000_000;
+            bbr.rate_epoch_lost = 50_000;
+            bbr.maybe_evaluate_delivery_soft_cap(start + Duration::from_secs(epoch + 1));
+        }
+        assert_eq!(bbr.auto_cap_bytes_per_second, Some(1_200_000));
+        assert_eq!(bbr.pacing_rate_limit(), Some(1_200_000));
+
+        // Loss disappears: automatic cap clears.
+        bbr.rate_epoch_start = Some(start + Duration::from_secs(6));
+        bbr.rate_epoch_acked = 1_000_000;
+        bbr.rate_epoch_unlimited_acked = 1_000_000;
+        bbr.rate_epoch_lost = 0;
+        bbr.maybe_evaluate_delivery_soft_cap(start + Duration::from_secs(7));
+        assert_eq!(bbr.auto_cap_bytes_per_second, None);
+        assert_eq!(bbr.pacing_rate_limit(), Some(2_500_000));
     }
 }

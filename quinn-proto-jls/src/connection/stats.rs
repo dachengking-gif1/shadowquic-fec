@@ -159,6 +159,10 @@ pub struct PathStats {
     ///
     /// `None` when the congestion controller does not provide an estimate.
     pub bandwidth_estimate: Option<u64>,
+    /// Effective soft bandwidth cap applied by the congestion controller, in bits per second
+    pub bandwidth_cap_bps: Option<u64>,
+    /// Cumulative time transmission waited for a configured sending budget.
+    pub bandwidth_limited: Duration,
     /// Congestion events on the connection
     pub congestion_events: u64,
     /// Spurious congestion events on the connection

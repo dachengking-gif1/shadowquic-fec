@@ -71,6 +71,50 @@ pub enum ExtOpcodeConn {
     EnableFec(u8) = 0x2,
     /// Echo diagnostic probe payload back on the same stream (used by `shadowquic diag`)
     DiagEcho(Vec<u8>) = 0x3,
+    /// Set the server's outgoing BBR soft cap for this connection (bits per second).
+    SetDownloadBandwidth(u64) = 0x4,
+    JoinDownloadBudget(DownloadBudget) = 0x5,
+    SpeedTest(SpeedTestRequest) = 0x6,
+    SpeedTestStats = 0x7,
+    SpeedTestPing(u64) = 0x8,
+    SpeedTestTimedPing(u64) = 0x9,
+}
+
+/// Sent after the echo token, so the timing report does not affect measured RTT.
+#[derive(PartialEq, SEncode, SDecode)]
+pub struct SpeedTestPeerTiming {
+    pub processing_us: u64,
+    /// `u64::MAX` indicates that the transport timing is unavailable.
+    pub first_transmit_us: u64,
+    pub queued_us: u64,
+    pub congestion_us: u64,
+    pub pacing_us: u64,
+    pub shared_us: u64,
+}
+
+#[derive(PartialEq, SEncode, SDecode)]
+pub struct DownloadBudget {
+    pub group: u128,
+    pub bits_per_second: u64,
+}
+
+#[derive(PartialEq, SEncode, SDecode)]
+pub struct SpeedTestRequest {
+    pub upload: u8,
+    pub seconds: u8,
+}
+
+#[derive(PartialEq, SEncode, SDecode)]
+pub struct SpeedTestStats {
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub bandwidth_wait_us: u64,
+}
+
+#[derive(PartialEq, SEncode, SDecode)]
+pub struct SpeedTestTransfer {
+    pub bytes: u64,
+    pub elapsed_us: u64,
 }
 #[derive(PartialEq, SEncode, SDecode, Clone)]
 #[cfg_attr(feature = "restful-api", derive(serde::Serialize))]

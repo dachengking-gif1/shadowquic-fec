@@ -30,6 +30,47 @@ use super::{SQConn, handle_udp_packet_recv, handle_udp_recv_ctrl, handle_udp_sen
 
 pub type SunnyQuicUsers = Arc<HashMap<SunnyCredential, String>>;
 
+use quinn_proto::congestion::SharedPacer;
+
+/// Lookup is scoped to the authenticated account on this server inbound.
+#[derive(Default)]
+pub(crate) struct DownloadGroups {
+    groups: std::sync::Mutex<HashMap<(String, u128), std::sync::Weak<SharedPacer>>>,
+}
+
+impl DownloadGroups {
+    fn join(
+        &self,
+        conn: &impl QuicConnection,
+        user: String,
+        request: crate::msgs::squic::DownloadBudget,
+    ) -> Result<(), SQExtError> {
+        let mut groups = self.groups.lock().unwrap();
+        let key = (user, request.group);
+        if let Some(group) = groups.get(&key).and_then(std::sync::Weak::upgrade) {
+            if group.rate_bps() != request.bits_per_second {
+                return Err(SQExtError::Other(
+                    "download budget differs from existing group".into(),
+                ));
+            }
+            return conn
+                .set_shared_pacer(group)
+                .then_some(())
+                .ok_or(SQExtError::NotAvailable);
+        }
+        let group = Arc::new(
+            SharedPacer::new(request.bits_per_second)
+                .ok_or_else(|| SQExtError::Other("download bandwidth must be positive".into()))?,
+        );
+        if !conn.set_shared_pacer(group.clone()) {
+            return Err(SQExtError::NotAvailable);
+        }
+        groups.retain(|_, group| group.strong_count() != 0);
+        groups.insert(key, Arc::downgrade(&group));
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 pub trait UserManager: Send + Sync {
     async fn add_user(&self, user: AuthUser) -> Result<(), SQExtError>;
@@ -206,7 +247,7 @@ impl<C: QuicConnection> SQServerConn<C> {
         &self,
         ext_opcode: SQExtOpcode,
         mut send: C::SendStream,
-        mut _recv: C::RecvStream,
+        recv: C::RecvStream,
     ) -> SResult<()> {
         match ext_opcode {
             SQExtOpcode::Conn(conn_opcode) => match conn_opcode {
@@ -230,6 +271,76 @@ impl<C: QuicConnection> SQServerConn<C> {
                         Ok(payload)
                     };
                     resp.encode(&mut send).await?;
+                }
+                ExtOpcodeConn::SetDownloadBandwidth(bps) => {
+                    let resp: Result<(), SQExtError> = if bps == 0 {
+                        Err(SQExtError::Other(
+                            "download bandwidth must be positive".into(),
+                        ))
+                    } else if self.inner.conn.set_outgoing_bandwidth_cap(bps) {
+                        Ok(())
+                    } else {
+                        Err(SQExtError::NotAvailable)
+                    };
+                    resp.encode(&mut send).await?;
+                }
+                ExtOpcodeConn::JoinDownloadBudget(request) => {
+                    self.inner.conn.wait_0rtt_accepted().await?;
+                    self.inner
+                        .conn
+                        .set_send_priority(&send, crate::quic::STREAM_PRIORITY_INTERACTIVE);
+                    let user = wait_sunny_auth(&self.inner).await?;
+                    let result = self
+                        .inner
+                        .download_groups
+                        .get()
+                        .ok_or(SQExtError::NotAvailable)
+                        .and_then(|groups| groups.join(&self.inner.conn, user, request));
+                    result.encode(&mut send).await?;
+                }
+                ExtOpcodeConn::SpeedTest(req) => {
+                    self.inner.conn.wait_0rtt_accepted().await?;
+                    super::speed_test::serve(
+                        &self.inner.conn,
+                        &self.inner.speed_test_permit,
+                        req,
+                        send,
+                        recv,
+                    )
+                    .await?;
+                }
+                ExtOpcodeConn::SpeedTestStats => {
+                    self.inner.conn.wait_0rtt_accepted().await?;
+                    self.inner
+                        .conn
+                        .set_send_priority(&send, crate::quic::STREAM_PRIORITY_INTERACTIVE);
+                    let result = self
+                        .inner
+                        .conn
+                        .get_conn_stats()
+                        .map(|stats| crate::msgs::squic::SpeedTestStats {
+                            sent_packets: stats.sent_packets,
+                            lost_packets: stats.lost_packets,
+                            bandwidth_wait_us: self.inner.conn.bandwidth_wait_us(),
+                        })
+                        .ok_or(SQExtError::NotAvailable);
+                    result.encode(&mut send).await?;
+                }
+                ExtOpcodeConn::SpeedTestTimedPing(token) => {
+                    super::speed_test::timed_ping(
+                        &self.inner.conn,
+                        std::time::Instant::now(),
+                        token,
+                        send,
+                    )
+                    .await?;
+                }
+                ExtOpcodeConn::SpeedTestPing(token) => {
+                    self.inner.conn.wait_0rtt_accepted().await?;
+                    self.inner
+                        .conn
+                        .set_send_priority(&send, crate::quic::STREAM_PRIORITY_INTERACTIVE);
+                    Ok::<_, SQExtError>(token).encode(&mut send).await?;
                 }
                 ExtOpcodeConn::EnableFec(version) => {
                     let resp: Result<u8, SQExtError> = if !self.fec_enabled {

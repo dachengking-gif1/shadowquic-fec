@@ -236,7 +236,7 @@ impl<'a> SendStream<'a> {
             return Err(WriteError::Blocked);
         }
 
-        let limit = self.state.write_limit();
+        let limits = self.state.write_limits();
 
         let max_send_data = self.state.max_send_data(self.id);
 
@@ -247,15 +247,13 @@ impl<'a> SendStream<'a> {
             .ok_or(WriteError::ClosedStream)?
             .get_or_insert_with(|| Send::new(max_send_data));
 
+        let limit = limits.for_priority(stream.priority);
         if limit == 0 {
             trace!(
                 stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
                 "write blocked by connection-level flow control or send window"
             );
-            if !stream.connection_blocked {
-                stream.connection_blocked = true;
-                self.state.connection_blocked.push(self.id);
-            }
+            self.state.connection_blocked.block(self.id, stream);
             // Only report blocking on the peer's limit, not on our own send window
             if self.state.data_sent == self.state.max_data
                 && self.state.data_blocked_limit != Some(self.state.max_data)
@@ -361,6 +359,11 @@ impl<'a> SendStream<'a> {
             .ok_or(ClosedStream { _private: () })?
             .get_or_insert_with(|| Send::new(max_send_data));
 
+        if stream.connection_blocked {
+            self.state
+                .connection_blocked
+                .reprioritize(self.id, stream.priority, priority);
+        }
         stream.priority = priority;
         Ok(())
     }

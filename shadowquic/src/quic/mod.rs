@@ -72,6 +72,29 @@ pub trait QuicConnection: Send + Sync + Clone + 'static {
     fn get_conn_stats(&self) -> Option<ConnStats> {
         None
     }
+    /// Apply a soft cap in bits per second to this connection's outgoing traffic.
+    /// Returns whether the active congestion controller supports the cap.
+    fn set_outgoing_bandwidth_cap(&self, _bps: u64) -> bool {
+        false
+    }
+    /// Attach the connection to a shared outgoing budget for its lifetime.
+    fn set_shared_pacer(
+        &self,
+        _pacer: std::sync::Arc<quinn_proto::congestion::SharedPacer>,
+    ) -> bool {
+        false
+    }
+    /// Time already spent waiting for the configured outgoing budget, in microseconds.
+    fn bandwidth_wait_us(&self) -> u64 {
+        0
+    }
+    /// Observe the transport queue and first packet of a diagnostic send stream.
+    fn trace_stream_send(
+        &self,
+        _stream: &Self::SendStream,
+    ) -> Option<Arc<quinn_proto::congestion::SendTiming>> {
+        None
+    }
     fn register_fec_observer(&self) -> Option<crate::observe::fec::FecConnGuard> {
         None
     }

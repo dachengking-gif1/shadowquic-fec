@@ -48,6 +48,15 @@ enum Command {
         #[arg(long)]
         no_active: bool,
     },
+    /// Measure upload, download and interactive latency on one and two QUIC connections
+    SpeedTest {
+        /// Select a ShadowQUIC outbound by tag
+        #[arg(long)]
+        outbound: Option<String>,
+        /// Transfer time per direction and connection count
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u8).range(2..=60))]
+        seconds: u8,
+    },
     /// Call SQuic control-plane APIs using the outbound config
     /// The username must be admin or permission will get denied by server.
     Api {
@@ -114,6 +123,12 @@ async fn main() {
                 probe_kib.saturating_mul(1024).min(4096 * 1024)
             };
             if let Err(error) = shadowquic::diag::run(cfg, outbound, probe_bytes).await {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        Command::SpeedTest { outbound, seconds } => {
+            if let Err(error) = shadowquic::diag::run_speed_test(cfg, outbound, seconds).await {
                 eprintln!("{error}");
                 std::process::exit(1);
             }

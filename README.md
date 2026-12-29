@@ -32,7 +32,7 @@
    - 新增私有 1-RTT 帧 `FEC_V3_ANNOUNCE`（`0x3ec4`，非 ack-eliciting）在 `EnableFec(3)` 协商后启用服务端 v3 发送能力；
    - `GET /api/v1/fec_stats`、`GET /api/v1/fec_history`（24h 分钟级 1440 点环形缓存）新增对端修包、突发交织、修复包率/修复包丢失率/有效吞吐（`total_goodput_bps`）与效率退让计数、BBR 估算带宽（`total_bbr_bandwidth_bps` / `max_bbr_bandwidth_bps` / `min_rtt_ms`），内置 `GET /fec` 与 Squirrelboard 插件同步展示。
 7. **交互优先调度与 GF(256) SIMD 加速**
-   - 1-RTT 发包按“控制帧 > 交互数据/紧急修复 > 大流数据 > 大流 FEC_REPAIR”分层；新建流前 64 KiB 为交互优先级，小 UDP 数据报（≤600 字节）进入交互队列，大流修复包按有限跳过量穿插发送；
+   - 1-RTT 发包按“控制帧 > 交互数据/紧急修复 > 大流数据 > 大流 FEC_REPAIR”分层；新建流前 64 KiB 为交互优先级，大流写入时为普通和交互流保留最多 64 KiB 的本地发送窗口，小 UDP 数据报（≤600 字节）进入交互队列，大流修复包按有限跳过量穿插发送；
    - GF(256) nibble 查表乘法在 ARM64 上使用 NEON `vqtbl1q_u8`，在 x86_64 上使用运行时检测的 AVX2 `vpshufb`，标量路径保留为回退。
 
 ### 策略预设与体检命令
@@ -46,6 +46,12 @@ shadowquic -c client.yaml diag --probe-kib 256 # 控制每个候选地址的回�
 ```
 
 `diag` 会对解析出的 IPv4/IPv6 候选地址逐个建立 ShadowQUIC 连接，协商 FEC 版本，通过私有 `DiagEcho` 控制扩展做有界回显探测（服务端需为同版本），输出 RTT、路径 MTU、丢包率、BBR 估计与主备建议；旧服务端不支持回显时会标注并仍输出握手与配置诊断。
+
+```bash
+shadowquic -c client.yaml speed-test --outbound shadowquic-outbound --seconds 5
+```
+
+`speed-test` 直达 VPS，分别测量一条和两条 QUIC 连接的上传、下载、丢包、限速等待时间和满载小请求 p99。开启 `shared-bandwidth: true` 后，同一出站的连接共用配置的上下行额度。VPS 需支持测速和共享下行扩展。详见 [终端配置和测速](./document/custom-protocol.md#直达-vps-测速)。
 
 ### 默认开启说明 & 最小配置示例
 

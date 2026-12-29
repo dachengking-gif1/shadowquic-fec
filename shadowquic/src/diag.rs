@@ -20,6 +20,10 @@ use crate::{
     squic::outbound::{get_peer_conn_stats, negotiate_fec},
 };
 
+mod probe;
+mod speed;
+pub use speed::run_speed_test;
+
 const DIAG_MAX_PROBE_ADDRS: usize = 8;
 const DIAG_MAX_PROBE_BYTES: usize = 4 * 1024 * 1024;
 const DIAG_MIN_PROBE_BYTES: usize = 64 * 1024;

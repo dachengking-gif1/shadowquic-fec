@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
-use super::deserialize_bps;
+use super::{deserialize_bps, deserialize_option_bps};
 use crate::config::{
     AuthUser, CHROME_PARROT_INITIAL_MTU, CHROME_PARROT_MIN_MTU, CipherSuitePreference,
     CongestionControl, HasCipherSuitePreference, SocketOpt, default_alpn,
@@ -362,6 +362,9 @@ impl Default for ShadowQuicClientCfg {
             max_connections: super::default_max_connections(),
             connection_rotate_secs: super::default_connection_rotate_secs(),
             max_mtu: None,
+            max_upload_bandwidth: None,
+            max_download_bandwidth: None,
+            shared_bandwidth: false,
             cipher_suite_preference: None,
             socket_opt: Default::default(),
             protect_path: Default::default(),
@@ -574,6 +577,18 @@ pub struct ShadowQuicClientCfg {
     /// When set, QUIC path MTU discovery will never probe or send packets exceeding this payload size.
     #[serde(default)]
     pub max_mtu: Option<u16>,
+
+    /// Soft cap on upload in bits per second, applied locally by BBR.
+    #[serde(default, deserialize_with = "deserialize_option_bps")]
+    pub max_upload_bandwidth: Option<u64>,
+
+    /// Soft cap on download in bits per second, requested from the server.
+    #[serde(default, deserialize_with = "deserialize_option_bps")]
+    pub max_download_bandwidth: Option<u64>,
+
+    /// Share the configured upload and download budgets across this outbound's connections.
+    #[serde(default)]
+    pub shared_bandwidth: bool,
 
     /// Android Only. the unix socket path for protecting android socket
     #[serde(default)]

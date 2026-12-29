@@ -178,6 +178,37 @@ impl QuicConnection for Connection {
             current_mtu: stats.path.current_mtu,
         })
     }
+    fn set_outgoing_bandwidth_cap(&self, bps: u64) -> bool {
+        let controller = self.congestion_state().into_any();
+        let Ok(bbr) = controller.downcast::<quinn_proto::congestion::Bbr>() else {
+            return false;
+        };
+        bbr.set_soft_cap_bps(Some(bps));
+        true
+    }
+    fn set_shared_pacer(&self, pacer: Arc<quinn_proto::congestion::SharedPacer>) -> bool {
+        self.congestion_state()
+            .into_any()
+            .downcast::<quinn_proto::congestion::Bbr>()
+            .is_ok_and(|bbr| bbr.set_shared_pacer(pacer))
+    }
+    fn bandwidth_wait_us(&self) -> u64 {
+        self.stats()
+            .path
+            .bandwidth_limited
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64
+    }
+    fn trace_stream_send(
+        &self,
+        stream: &quinn::SendStream,
+    ) -> Option<Arc<quinn_proto::congestion::SendTiming>> {
+        self.congestion_state()
+            .into_any()
+            .downcast::<quinn_proto::congestion::Bbr>()
+            .ok()?
+            .trace_stream_send(stream.id())
+    }
     fn register_fec_observer(&self) -> Option<crate::observe::fec::FecConnGuard> {
         Some(crate::observe::fec::register_connection(self.clone()))
     }
@@ -449,12 +480,15 @@ pub fn gen_client_transport_config(
         CongestionControl::NewReno => {
             tp_cfg.congestion_controller_factory(Arc::new(NewRenoConfig::default()))
         }
-        CongestionControl::Bbr => {
-            tp_cfg.congestion_controller_factory(Arc::new(BbrConfig::default()))
-        }
-        CongestionControl::Bbr3 => {
-            warn!("BBR3 is not implemented yet in client, fallback to BBR");
-            tp_cfg.congestion_controller_factory(Arc::new(BbrConfig::default()))
+        CongestionControl::Bbr | CongestionControl::Bbr3 => {
+            if matches!(cfg.congestion_control, CongestionControl::Bbr3) {
+                warn!("BBR3 is not implemented yet in client, fallback to BBR");
+            }
+            let mut bbr = BbrConfig::default();
+            if !cfg.shared_bandwidth {
+                bbr.soft_cap_bps(cfg.max_upload_bandwidth);
+            }
+            tp_cfg.congestion_controller_factory(Arc::new(bbr))
         }
         CongestionControl::Brutal(ref brutal) => {
             tracing::info!(?brutal, "using brutal congestion control");

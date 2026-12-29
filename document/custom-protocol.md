@@ -53,6 +53,9 @@ ShadowQUIC 运行在已完成 JLS 鉴权的 QUIC 连接之上，连接内不再�
   - `0x01`（`H3SettingsPreface`，**本次魔改新增**）：连接建立初期在首条双向流上交换仿真 HTTP/3 `SETTINGS` 与 QPACK 控制流序言帧（客户端发送 `23` 字节 Chrome 特征 `SETTINGS`，服务端回复 `20` 字节标准 H3 `SETTINGS`），使连接刚建立时的早期 1-RTT 帧长度和收发时序贴合真实浏览器打开网页时的 HTTP/3 控制流行为。
   - `0x02`（`EnableFec(u8)`，**本次魔改新增**）：协商 1-RTT GF(256) FEC + HARQ 能力（载荷为协议版本号：`3` 支持多级交织 stride 2/3/4、窗口 32 与 `FEC_V3_ANNOUNCE`，`2` 支持突发交织修包与双向 `FEC_TELEMETRY`，`1` 为基础版兼容）。客户端优先发送 `3`，服务端按能力回复 `3/2/1`；若对端只支持 `2` 则自动使用 v2 上限（窗口 24、stride 2）；若对端返回 `NotAvailable` 则回退 v1；若对端未开启 `fec.enabled: true` 或为原版 ShadowQUIC 节点，会自动优雅降级关闭 FEC。
   - `0x03`（`DiagEcho(Vec<u8>)`，**本次魔改新增**）：有界回显诊断扩展，仅由 `shadowquic diag` 使用（单请求上限 64 KiB），用于在真实隧道内测量路径丢包、RTT 和 MTU。
+  - `0x04`（`SetDownloadBandwidth(u64)`）：为当前连接设置下行 BBR 软封顶，单位为 bit/s。
+  - `0x05`（`JoinDownloadBudget`）：以 `u128` 组 ID 和 `u64` bit/s 加入共享下行预算。服务端按已认证账号查找组，同组各连接须协商相同速率。
+  - `0x06`（`SpeedTest`）请求指定方向和时长的流式测速，由接收方统计有效字节数。`0x07` 查询发送端丢包计数和限速等待时间，`0x08` 承载原版回显探针。`0x09` 先回显探针，再返回 VPS 从解码请求到准备回复及首次生成回复 QUIC 包的耗时。
 - **`OPCODE = 0x02`（用户管理扩展 `ExtOpcodeUser`）**：支持在线增删用户与流量统计（仅 `admin` 前缀认证用户可调用）。
 
 ---
@@ -196,6 +199,9 @@ outbound:
   mtu-discovery: true
   blackhole-detection: true
   congestion-control: bbr
+  # shared-bandwidth: true            # 按此出站共享以下两个方向的额度
+  # max-upload-bandwidth: 36000000    # 上行发送速率，单位 bit/s
+  # max-download-bandwidth: 280000000 # 下行发送速率，单位 bit/s
   zero-rtt: true
   gso: true
   over-stream: false                  # UDP 走原生 QUIC Datagram，低延迟无队头阻塞
@@ -210,6 +216,24 @@ outbound:
 
 log-level: warn
 ```
+
+默认按单条连接限速。`max-upload-bandwidth` 由终端 BBR 执行，`max-download-bandwidth` 由 VPS 的 BBR 执行。单连接模式下，VPS 拒绝下行封顶或协商超时时，终端记录警告并继续连接。省略字段或填 `0` 可关闭该方向的封顶。整数采用十进制 bit/s，例如 `36000000` 对应 36 Mbps。字符串后缀 `K`、`M` 和 `G` 沿用配置解析器的 1024 进制。
+
+设置 `shared-bandwidth: true` 后，同一客户端进程中该出站的在用连接和轮换期间仍在传输的旧连接按方向共享额度。一条连接有流量时可用完整发送额度，多条连接同时发送时共用额度。使用同一账号的其他设备各有自己的组。服务端下行共享范围为同一个 VPS 进程的同一个入站。终端和 VPS 都需升级，启用限速的一侧使用 BBR。VPS 无需填写终端带宽值。共享下行协商失败时，该连接不会交给代理流使用。
+
+共享预算为同组其他连接上的短 TCP 流和小 QUIC Datagram 预留发包机会。TCP 流每个方向累计写入 64 KiB 后降为大流量优先级。小 QUIC Datagram 的大小上限为 600 字节，含代理封装头。配置限制 QUIC 的发送速率，应用有效吞吐受协议开销、FEC、RTT 和拥塞影响。
+
+ShadowQUIC 在每条 QUIC 连接的本地发送窗口中为普通和交互流保留 `min(64 KiB, send-window / 16)` 的写入空间，防止降级后的大流占满缓冲区。只有预留空间可用时，等待写入的大流继续等待，普通和交互流可以先写入。此机制与共享限速独立，不增加内存上限，也不绕过对端流量控制、拥塞控制或带宽限速。无需额外配置，升级发送端即可生效。
+
+#### 直达 VPS 测速
+
+```sh
+shadowquic -c config.yaml speed-test --outbound shadowquic-outbound --seconds 30
+```
+
+客户端会用系统 DNS 解析 VPS 地址，并直连同一个 VPS。先后使用一条连接和两条并发连接，各测一次上传和下载。`--seconds` 指每轮有效负载的测量时长，可设为 2–60 秒。旧版测速服务端支持最多 30 秒和回显 RTT。单连接轮次在该连接上发小请求，双连接轮次在第二条连接上发。测速沿用该出站的带宽及 FEC 配置。
+
+输出包含有效吞吐、QUIC RTT、发送端丢包和限速等待。小请求报告 750 ms 内回复的 p99、超过 750 ms 的比例，以及迟到回复和 3 秒内无回复的数量。分段计时分别给出终端和 VPS 从登记探针到首个 QUIC 包进入发送流程的时间，以及拥塞窗口、本地 pacing 和共享额度各自阻塞发包的时间。终端还报告 `Request write_all`，即小请求全部写入 QUIC 的耗时；它与首包计时重叠，不应相加。VPS 还报告解码请求到准备回复的耗时。余下的往返时间含网络、操作系统队列及接收处理，不能直接拆为上下行单程时延。两端使用各自的单调时钟。当前传输层的逐流计时支持 BBR，其他拥塞控制仍可报告回显 RTT 和 VPS 处理耗时。
 
 ### 2. VPS / 服务端配置（`/etc/shadowquic/server.yaml`）
 

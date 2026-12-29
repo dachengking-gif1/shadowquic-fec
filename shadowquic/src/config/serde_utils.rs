@@ -198,3 +198,15 @@ where
 
     deserializer.deserialize_any(BpsVisitor)
 }
+
+pub fn deserialize_option_bps<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(transparent)]
+    struct Bandwidth(#[serde(deserialize_with = "deserialize_bps")] u64);
+
+    let bandwidth = <Option<Bandwidth> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(bandwidth.map(|Bandwidth(bps)| bps).filter(|&bps| bps != 0))
+}

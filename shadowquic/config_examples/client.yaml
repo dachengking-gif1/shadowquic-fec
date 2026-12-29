@@ -18,6 +18,10 @@ outbounds:
     alpn: ["h3"]
     initial-mtu: 1300
     congestion-control: bbr
+    # Optional BBR bandwidth caps in bits per second, configured on the client.
+    # shared-bandwidth: true       # Share the caps across this outbound's connections.
+    # max-upload-bandwidth: 36000000
+    # max-download-bandwidth: 280000000 # Requires an updated server using BBR.
     zero-rtt: true
     chrome-parrot: true # Enable Google Chrome 155 QUIC + TLS ClientHello fingerprint masquerading (default true; 1250B Chaos Initials, PQ X25519MLKEM768, ML-DSA sigalgs, trust_anchors 0xca34, Brotli cert compression, GREASE ECH, ALPS, Chrome TPs, 0-len SCID)
     max-connections: 2 # Number of concurrent QUIC connections using distinct local UDP source ports (default 2)

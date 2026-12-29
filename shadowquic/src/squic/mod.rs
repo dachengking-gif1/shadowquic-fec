@@ -40,6 +40,7 @@ use crate::{
 
 pub mod inbound;
 pub mod outbound;
+pub(crate) mod speed_test;
 
 #[cfg(test)]
 mod udp_recv_tests;
@@ -53,6 +54,8 @@ pub struct SQConn<T: QuicConnection>(Arc<SQConnInner<T>>);
 pub struct SQConnInner<T: QuicConnection> {
     pub(crate) conn: T,
     pub authed: SetOnce<SResult<String>>,
+    pub(crate) download_groups: std::sync::OnceLock<Arc<inbound::DownloadGroups>>,
+    pub(crate) speed_test_permit: tokio::sync::Semaphore,
     pub(crate) send_id_store: IDStore<()>,
     pub(crate) recv_id_store: IDStore<(AnyUdpSend, SocksAddr)>,
     /// Latest successful peer stats response and the time it was received.
@@ -74,6 +77,8 @@ impl<T: QuicConnection> SQConn<T> {
         SQConn(Arc::new(SQConnInner {
             conn,
             authed,
+            download_groups: Default::default(),
+            speed_test_permit: tokio::sync::Semaphore::new(1),
             send_id_store: Default::default(),
             recv_id_store: IDStore {
                 id_counter: Default::default(),
@@ -456,6 +461,7 @@ pub async fn handle_udp_send<C: QuicConnection>(
         unistream_map: Default::default(),
     };
     let quic_conn = conn.conn.clone();
+    quic_conn.set_send_priority(&send, crate::quic::STREAM_PRIORITY_INTERACTIVE);
     let mut trace_seq = 0_u64;
     loop {
         let (bytes, dst) = down_stream.recv_from().await?;

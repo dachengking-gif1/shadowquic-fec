@@ -62,11 +62,9 @@ impl PathData {
         generation: u64,
         now: Instant,
         config: &TransportConfig,
+        previous: Option<&Self>,
     ) -> Self {
-        let congestion = config
-            .congestion_controller_factory
-            .clone()
-            .build(now, config.get_initial_mtu());
+        let congestion = Self::new_congestion(now, config, previous);
         Self {
             remote,
             rtt: RttEstimator::new(config.initial_rtt),
@@ -148,10 +146,7 @@ impl PathData {
     /// This is useful when it is known the underlying path has changed.
     pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig) {
         self.rtt = RttEstimator::new(config.initial_rtt);
-        self.congestion = config
-            .congestion_controller_factory
-            .clone()
-            .build(now, config.get_initial_mtu());
+        self.congestion = Self::new_congestion(now, config, Some(self));
         self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
         self.pacing = Pacer::new(
             self.rtt.get(),
@@ -160,6 +155,17 @@ impl PathData {
             config.max_outgoing_bytes_per_second,
             now,
         );
+    }
+
+    fn new_congestion(
+        now: Instant,
+        config: &TransportConfig,
+        previous: Option<&Self>,
+    ) -> Box<dyn congestion::Controller> {
+        let mtu = config.get_initial_mtu();
+        previous
+            .and_then(|path| path.congestion.for_new_path(mtu))
+            .unwrap_or_else(|| config.congestion_controller_factory.clone().build(now, mtu))
     }
 
     /// Indicates whether we're a server that hasn't validated the peer's address and hasn't
@@ -484,7 +490,7 @@ mod tests {
         let now = Instant::now();
         let config = TransportConfig::default();
         let remote = "203.0.113.1:4433".parse().unwrap();
-        let mut path = PathData::new(remote, true, None, 0, now, &config);
+        let mut path = PathData::new(remote, true, None, 0, now, &config, None);
         let mtu = path.current_mtu();
         let window = path.congestion.window();
 

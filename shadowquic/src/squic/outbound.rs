@@ -472,6 +472,33 @@ pub async fn negotiate_fec<C: QuicConnection>(sq_conn: &SQConn<C>) -> SResult<u8
     }
 }
 
+/// Ask the server to cap its send rate on this connection.
+pub(crate) async fn request_download_bandwidth<C: QuicConnection>(
+    sq_conn: &SQConn<C>,
+    bps: u64,
+) -> SResult<Result<(), SQExtError>> {
+    let (mut send, mut recv, _id) = sq_conn.open_bi().await?;
+    let req = SQReq::SQExtension(SQExtOpcode::Conn(ExtOpcodeConn::SetDownloadBandwidth(bps)));
+    req.encode(&mut send).await?;
+    Result::<(), SQExtError>::decode(&mut recv).await
+}
+
+pub(crate) async fn join_download_budget<C: QuicConnection>(
+    sq_conn: &SQConn<C>,
+    group: u128,
+    bits_per_second: u64,
+) -> SResult<Result<(), SQExtError>> {
+    let (mut send, mut recv, _id) = sq_conn.open_bi().await?;
+    let req = SQReq::SQExtension(SQExtOpcode::Conn(ExtOpcodeConn::JoinDownloadBudget(
+        crate::msgs::squic::DownloadBudget {
+            group,
+            bits_per_second,
+        },
+    )));
+    req.encode(&mut send).await?;
+    Result::<(), SQExtError>::decode(&mut recv).await
+}
+
 pub async fn add_user<C: QuicConnection>(
     sq_conn: &SQConn<C>,
     username: &str,

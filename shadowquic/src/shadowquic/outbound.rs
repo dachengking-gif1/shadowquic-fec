@@ -147,6 +147,8 @@ pub struct ShadowQuicClient {
     cached_rtt_us: Arc<AtomicU64>,
     cached_loss_ppm: Arc<AtomicU32>,
     session_store: Option<Arc<PersistentClientSessionStore>>,
+    upload_budget: Option<Arc<quinn_proto::congestion::SharedPacer>>,
+    download_group: Option<u128>,
     pub(crate) collect_stats: AtomicBool,
     client_cfg: quinn::ClientConfig,
     pub config: ShadowQuicClientCfg,
@@ -203,6 +205,16 @@ impl ShadowQuicClient {
         if restored_loss_ppm > 0 {
             cached_loss_ppm.store(restored_loss_ppm, Relaxed);
         }
+        let upload_budget = if cfg.shared_bandwidth {
+            cfg.max_upload_bandwidth
+                .and_then(quinn_proto::congestion::SharedPacer::new)
+                .map(Arc::new)
+        } else {
+            None
+        };
+        let download_group = (cfg.shared_bandwidth
+            && cfg.max_download_bandwidth.is_some_and(|bps| bps > 0))
+        .then(rand::random::<u128>);
         Self {
             quic_conn: Arc::new(Mutex::new(None)),
             pool_slots: (0..pool_size).map(|_| Arc::new(Mutex::new(None))).collect(),
@@ -211,6 +223,8 @@ impl ShadowQuicClient {
             cached_rtt_us,
             cached_loss_ppm,
             session_store,
+            upload_budget,
+            download_group,
             collect_stats: AtomicBool::new(false),
             client_cfg,
             quic_end: OnceCell::new(),
@@ -459,6 +473,13 @@ impl ShadowQuicClient {
                 }
             }
 
+            if let Err(error) = self.configure_bandwidth(&conn, handshake_timeout).await {
+                warn!(%addr, %error, "could not configure shared bandwidth");
+                endpoint.close_endpoint();
+                last_err = Some(error);
+                continue;
+            }
+
             if self.config.zero_rtt && !confirmed_sync {
                 let confirm_conn = conn.clone();
                 let rtt_target = self
@@ -696,6 +717,52 @@ impl ShadowQuicClient {
         Err(last_err.unwrap_or_else(|| SError::DomainResolveFailed(self.config.addr.clone())))
     }
 
+    async fn configure_bandwidth(
+        &self,
+        conn: &ShadowQuicConn,
+        timeout: Duration,
+    ) -> Result<(), SError> {
+        if let Some(budget) = &self.upload_budget
+            && !conn.conn.set_shared_pacer(budget.clone())
+        {
+            return Err(SError::InvalidConfig(
+                "shared upload bandwidth requires BBR".into(),
+            ));
+        }
+        let Some(bps) = self.config.max_download_bandwidth.filter(|&bps| bps != 0) else {
+            return Ok(());
+        };
+        let result = tokio::time::timeout(timeout, async {
+            conn.conn.wait_0rtt_accepted().await?;
+            match self.download_group {
+                Some(group) => outbound::join_download_budget(conn, group, bps).await,
+                None => outbound::request_download_bandwidth(conn, bps).await,
+            }
+        })
+        .await;
+        if self.download_group.is_some() {
+            return match result {
+                Ok(Ok(Ok(()))) => Ok(()),
+                Ok(Ok(Err(error))) => Err(std::io::Error::other(format!(
+                    "server rejected shared download bandwidth: {error:?}"
+                ))
+                .into()),
+                Ok(Err(error)) => Err(std::io::Error::other(format!(
+                    "shared download bandwidth negotiation failed: {error}"
+                ))
+                .into()),
+                Err(error) => Err(std::io::Error::from(error).into()),
+            };
+        }
+        match result {
+            Ok(Ok(Ok(()))) => debug!(bps, "server applied download bandwidth cap"),
+            Ok(Ok(Err(err))) => warn!(bps, ?err, "server declined download bandwidth cap"),
+            Ok(Err(err)) => warn!(bps, %err, "could not negotiate download bandwidth cap"),
+            Err(_) => warn!(bps, "download bandwidth cap negotiation timed out"),
+        }
+        Ok(())
+    }
+
     pub async fn get_conn(&self) -> Result<ShadowQuicConn, SError> {
         let candidates = self.resolve_candidate_addrs().await?;
         let multi = candidates.len() > 1;
@@ -774,6 +841,18 @@ impl ShadowQuicClient {
                 conn,
                 SetOnce::new_with(Some(Ok(self.config.username.clone()))),
             );
+            if let Err(error) = self
+                .configure_bandwidth(&conn, ZERO_RTT_HANDSHAKE_TIMEOUT)
+                .await
+            {
+                conn.conn
+                    .close(0u32.into(), b"shared bandwidth negotiation failed");
+                if let Some(endpoint) = owned_endpoint {
+                    endpoint.close_endpoint();
+                }
+                last_err = Some(error);
+                continue;
+            }
             let conn_clone = conn.clone();
             tokio::spawn(
                 async move {
@@ -857,6 +936,17 @@ impl ShadowQuicClient {
         } else {
             rr_idx
         }
+    }
+
+    pub(crate) async fn open_speed_test_connection(
+        &self,
+        slot: usize,
+    ) -> Result<ShadowQuicConn, SError> {
+        let (conn, _, _, _) = self
+            .connect_fresh_slot(slot, &self.pool_slots[slot])
+            .await?;
+        conn.conn.wait_0rtt_accepted().await?;
+        Ok(conn)
     }
 
     async fn prepare_conn(&self) -> Result<(ShadowQuicConn, ActiveStreamGuard), SError> {
@@ -1062,6 +1152,187 @@ impl Outbound for ShadowQuicClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn configured_bandwidth_caps_apply_to_each_direction_and_connection() {
+        use crate::{
+            Inbound, ProxyRequest,
+            config::{JlsUpstream, ShadowQuicServerCfg},
+            shadowquic::inbound::ShadowQuicServer,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const UPLOAD_BPS: u64 = 2_000_000;
+        const DOWNLOAD_BPS: u64 = 6_000_000;
+        const PAYLOAD_LEN: usize = 512 * 1024;
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut server = ShadowQuicServer::new(ShadowQuicServerCfg {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                users: vec![AuthUser {
+                    username: "test".into(),
+                    password: "secret".into(),
+                }],
+                jls_upstream: JlsUpstream {
+                    addr: "localhost:443".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            server.init().await.unwrap();
+
+            let config = ShadowQuicClientCfg {
+                addr: server.endpoint.local_addr().unwrap().to_string(),
+                server_name: "localhost".into(),
+                username: "test".into(),
+                password: "secret".into(),
+                chrome_parrot: false,
+                zero_rtt: true,
+                max_connections: 1,
+                fec: crate::config::FecCfg {
+                    enabled: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let resolver = Arc::new(ResolverManager::default());
+            let capped_client = ShadowQuicClient::new(
+                ShadowQuicClientCfg {
+                    max_upload_bandwidth: Some(UPLOAD_BPS),
+                    max_download_bandwidth: Some(DOWNLOAD_BPS),
+                    ..config.clone()
+                },
+                resolver.clone(),
+            );
+            let uncapped_client = ShadowQuicClient::new(config, resolver);
+            let (capped, _guard) = capped_client.prepare_conn().await.unwrap();
+            let uncapped = uncapped_client.get_conn().await.unwrap();
+            assert_eq!(capped.conn.stats().path.bandwidth_cap_bps, Some(UPLOAD_BPS));
+            assert_eq!(uncapped.conn.stats().path.bandwidth_cap_bps, None);
+
+            let dst = "127.0.0.1:1234".parse::<SocketAddr>().unwrap().into();
+            let mut capped_stream = outbound::connect_tcp(&capped, dst).await.unwrap();
+            let ProxyRequest::Tcp(mut capped_peer) = server.accept().await.unwrap() else {
+                panic!("expected a TCP request");
+            };
+            let payload = vec![0xab; PAYLOAD_LEN];
+            let mut received = vec![0; PAYLOAD_LEN];
+            let start = Instant::now();
+            tokio::try_join!(
+                capped_stream.write_all(&payload),
+                capped_peer.stream.read_exact(&mut received),
+            )
+            .unwrap();
+            let upload = start.elapsed();
+            assert_eq!(received, payload);
+            received.fill(0);
+
+            let start = Instant::now();
+            tokio::try_join!(
+                capped_peer.stream.write_all(&payload),
+                capped_stream.read_exact(&mut received),
+            )
+            .unwrap();
+            let download = start.elapsed();
+            assert_eq!(received, payload);
+            received.fill(0);
+
+            let dst = "127.0.0.1:1234".parse::<SocketAddr>().unwrap().into();
+            let mut uncapped_stream = outbound::connect_tcp(&uncapped, dst).await.unwrap();
+            let ProxyRequest::Tcp(mut uncapped_peer) = server.accept().await.unwrap() else {
+                panic!("expected a TCP request");
+            };
+            let start = Instant::now();
+            tokio::try_join!(
+                uncapped_peer.stream.write_all(&payload),
+                uncapped_stream.read_exact(&mut received),
+            )
+            .unwrap();
+            let uncapped_download = start.elapsed();
+            assert_eq!(received, payload);
+
+            let bps = |elapsed: Duration| PAYLOAD_LEN as f64 * 8.0 / elapsed.as_secs_f64();
+            eprintln!(
+                "loopback upload {:.2} Mbps, download {:.2} Mbps, uncapped download {:.2} Mbps",
+                bps(upload) / 1e6,
+                bps(download) / 1e6,
+                bps(uncapped_download) / 1e6,
+            );
+            assert!(bps(upload) <= UPLOAD_BPS as f64 * 1.1);
+            assert!(bps(download) <= DOWNLOAD_BPS as f64 * 1.1);
+            assert!(download < upload);
+            assert!(uncapped_download < download);
+        })
+        .await
+        .expect("loopback transfer timed out");
+    }
+
+    #[tokio::test]
+    async fn download_bandwidth_request_is_optional_for_older_servers() {
+        use crate::{
+            config::{JlsUpstream, ShadowQuicServerCfg},
+            msgs::{SDecode, squic::SQReq},
+            quic::QuicServer,
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let server = crate::shadowquic::quinn_wrapper::EndServer::new(&ShadowQuicServerCfg {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                users: vec![AuthUser {
+                    username: "test".into(),
+                    password: "secret".into(),
+                }],
+                jls_upstream: JlsUpstream {
+                    addr: "localhost:443".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let client = ShadowQuicClient::new(
+                ShadowQuicClientCfg {
+                    addr: server.local_addr().unwrap().to_string(),
+                    server_name: "localhost".into(),
+                    username: "test".into(),
+                    password: "secret".into(),
+                    chrome_parrot: false,
+                    max_upload_bandwidth: Some(18_000_000),
+                    max_download_bandwidth: Some(280_000_000),
+                    ..Default::default()
+                },
+                Arc::new(ResolverManager::default()),
+            );
+            let accept = async {
+                let conn = QuicServer::accept(&server).await.unwrap();
+                let (send, mut recv) = conn.accept_bi().await.unwrap();
+                assert!(matches!(
+                    SQReq::decode(&mut recv).await.unwrap(),
+                    SQReq::SQExtension(crate::msgs::squic::SQExtOpcode::Conn(
+                        crate::msgs::squic::ExtOpcodeConn::SetDownloadBandwidth(280_000_000)
+                    ))
+                ));
+                // An older server drops this stream when it encounters the unknown opcode.
+                drop(send);
+                conn
+            };
+            let (conn, peer) = tokio::join!(client.get_conn(), accept);
+            let conn = conn.unwrap();
+            assert_eq!(conn.conn.stats().path.bandwidth_cap_bps, Some(18_000_000));
+            assert_eq!(peer.stats().path.bandwidth_cap_bps, None);
+            let dst = "127.0.0.1:1234".parse::<SocketAddr>().unwrap();
+            let accept = async {
+                let (_, mut recv) = peer.accept_bi().await.unwrap();
+                assert!(SQReq::decode(&mut recv).await.unwrap() == SQReq::SQConnect(dst.into()));
+            };
+            let (stream, ()) = tokio::join!(outbound::connect_tcp(&conn, dst.into()), accept);
+            assert!(stream.is_ok());
+        })
+        .await
+        .expect("compatibility check timed out");
+    }
 
     #[test]
     fn record_fec_loss_decays_and_clamps_properly() {

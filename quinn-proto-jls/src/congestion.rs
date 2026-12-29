@@ -8,6 +8,13 @@ use std::sync::Arc;
 mod bbr;
 mod cubic;
 mod new_reno;
+mod send_timing;
+mod shared_pacer;
+
+pub(crate) use send_timing::SendBlock;
+pub use send_timing::{SendTiming, SendTimingSnapshot};
+
+pub use shared_pacer::{SharedPacer, SharedPacerMember};
 
 pub use bbr::{Bbr, BbrConfig};
 pub use cubic::{Cubic, CubicConfig};
@@ -80,6 +87,7 @@ pub trait Controller: Send + Sync {
             ssthresh: None,
             pacing_rate: None,
             bandwidth_estimate: None,
+            bandwidth_cap_bps: None,
         }
     }
 
@@ -88,6 +96,36 @@ pub trait Controller: Send + Sync {
 
     /// Initial congestion window
     fn initial_window(&self) -> u64;
+
+    /// Effective pacing rate cap in bytes per second, if the controller has one.
+    ///
+    /// The connection pacer enforces this cap in addition to any transport-level
+    /// `max_outgoing_bytes_per_second`.
+    fn pacing_rate_limit(&self) -> Option<u64> {
+        None
+    }
+
+    /// Shared sending budget for this connection, when configured.
+    fn shared_pacer(&self) -> Option<&SharedPacerMember> {
+        None
+    }
+
+    /// Active capture for the first transmission of a diagnostic stream.
+    fn send_timing(&self) -> Option<Arc<SendTiming>> {
+        None
+    }
+
+    /// Configured sending limit, before automatic rate adjustment, in bits per second.
+    fn configured_bandwidth_cap_bps(&self) -> Option<u64> {
+        None
+    }
+
+    /// Build a fresh controller for a new path while retaining connection-level settings.
+    ///
+    /// Returning `None` uses the configured factory as for the initial path.
+    fn for_new_path(&self, _mtu: u16) -> Option<Box<dyn Controller>> {
+        None
+    }
 
     /// Returns Self for use in down-casting to extract implementation details
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
@@ -105,6 +143,8 @@ pub struct ControllerMetrics {
     pub pacing_rate: Option<u64>,
     /// Estimated sustainable path bandwidth (bits/s)
     pub bandwidth_estimate: Option<u64>,
+    /// Effective soft bandwidth cap (bits/s), if any
+    pub bandwidth_cap_bps: Option<u64>,
 }
 
 /// Constructs controllers on demand

@@ -259,6 +259,7 @@ impl Controller for Cubic {
             ssthresh: Some(self.state.ssthresh),
             pacing_rate: None,
             bandwidth_estimate: None,
+            bandwidth_cap_bps: None,
         }
     }
 

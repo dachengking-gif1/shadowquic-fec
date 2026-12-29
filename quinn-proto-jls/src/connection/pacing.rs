@@ -59,6 +59,7 @@ impl Pacer {
     ///
     /// The 5/4 ratio used here comes from the suggestion that N = 1.25 in the draft IETF RFC for
     /// QUIC.
+    #[cfg(test)]
     pub(super) fn delay(
         &mut self,
         smoothed_rtt: Duration,
@@ -67,12 +68,32 @@ impl Pacer {
         window: u64,
         now: Instant,
     ) -> Option<Instant> {
+        self.delay_with_cap(smoothed_rtt, bytes_to_send, mtu, window, None, now)
+    }
+
+    /// Return the time at which a datagram may be sent under both pacing limits.
+    /// `None` means the datagram may be sent immediately.
+    pub(super) fn delay_with_cap(
+        &mut self,
+        smoothed_rtt: Duration,
+        bytes_to_send: u64,
+        mtu: u16,
+        window: u64,
+        controller_cap: Option<u64>,
+        now: Instant,
+    ) -> Option<Instant> {
         debug_assert_ne!(
             window, 0,
             "zero-sized congestion control window is nonsense"
         );
 
-        let window = rate_limited_window(smoothed_rtt, window, self.max_bytes_per_second);
+        let rate_limit = match (self.max_bytes_per_second, controller_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let window = rate_limited_window(smoothed_rtt, window, rate_limit);
         if window != self.last_window || mtu != self.last_mtu {
             self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
 
@@ -87,12 +108,10 @@ impl Pacer {
             return None;
         }
 
-        // we disable pacing for extremely large windows
-        if window > u64::from(u32::MAX) {
+        // Preserve the uncapped fast path for extremely large windows.
+        if rate_limit.is_none() && window > u64::from(u32::MAX) {
             return None;
         }
-
-        let window = window as u32;
 
         let time_elapsed = now.checked_duration_since(self.prev).unwrap_or_else(|| {
             warn!("received a timestamp early than a previous recorded time, ignoring");
@@ -103,8 +122,11 @@ impl Pacer {
             return None;
         }
 
-        let elapsed_rtts = time_elapsed.as_secs_f64() / smoothed_rtt.as_secs_f64();
-        let new_tokens = (window as f64 * 1.25 * elapsed_rtts).round() as u64;
+        let window_rate = window as f64 * 1.25 / smoothed_rtt.as_secs_f64();
+        let rate = rate_limit
+            .filter(|&limit| limit != 0)
+            .map_or(window_rate, |limit| window_rate.min(limit as f64));
+        let new_tokens = (rate * time_elapsed.as_secs_f64()).round() as u64;
         self.tokens = self.tokens.saturating_add(new_tokens).min(self.capacity);
 
         // In the unlikely event that we're getting polled faster than tokens are generated, ensure
@@ -118,14 +140,8 @@ impl Pacer {
             return None;
         }
 
-        let unscaled_delay = smoothed_rtt
-            .checked_mul((bytes_to_send.max(self.capacity) - self.tokens) as _)
-            .unwrap_or(Duration::MAX)
-            / window;
-
-        // divisions come before multiplications to prevent overflow
-        // this is the time at which the pacing window becomes empty
-        Some(now + (unscaled_delay / 5) * 4)
+        let bytes_needed = bytes_to_send.max(self.capacity) - self.tokens;
+        Some(now + Duration::from_secs_f64(bytes_needed as f64 / rate))
     }
 }
 
@@ -356,6 +372,30 @@ mod tests {
             None
         );
         assert_eq!(pacer.tokens, pacer.capacity);
+    }
+
+    #[test]
+    fn controller_cap_limits_refill_even_when_one_rtt_earns_less_than_one_byte() {
+        let window = 2_000_000;
+        let mtu = 1200;
+        let rtt = Duration::from_micros(100);
+        let start = Instant::now();
+        let mut pacer = Pacer::new(rtt, window, mtu, Some(2_000), start);
+
+        let delay = |pacer: &mut Pacer, now, controller_cap| {
+            pacer.delay_with_cap(rtt, u64::from(mtu), mtu, window, Some(controller_cap), now)
+        };
+        assert_eq!(delay(&mut pacer, start, 1_000), None);
+        pacer.on_transmit(mtu);
+        assert_eq!(
+            delay(&mut pacer, start, 1_000),
+            Some(start + Duration::from_millis(1_200)),
+        );
+        // Raising the controller cap still leaves the tighter transport limit in effect.
+        assert_eq!(
+            delay(&mut pacer, start, 4_000),
+            Some(start + Duration::from_millis(600)),
+        );
     }
 
     #[test]

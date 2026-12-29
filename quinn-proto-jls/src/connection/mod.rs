@@ -21,6 +21,7 @@ use crate::{
     cid_queue::CidQueue,
     coding::BufMutExt,
     config::{ServerConfig, TransportConfig},
+    congestion::SendBlock,
     connection::spaces::LostPacket,
     crypto::{self, KeyPair, Keys, PacketKey},
     frame::{self, Close, Datagram, FrameStruct, NewConnectionId, NewToken},
@@ -253,6 +254,7 @@ pub struct Connection {
     fec: fec::FecState,
     /// Connection level statistics
     stats: ConnectionStats,
+    bandwidth_blocked_since: Option<Instant>,
     /// QUIC version used for the connection.
     version: u32,
 }
@@ -308,7 +310,7 @@ impl Connection {
                 now,
                 if pref_addr_cid.is_some() { 2 } else { 1 },
             ),
-            path: PathData::new(remote, allow_mtud, None, 0, now, &config),
+            path: PathData::new(remote, allow_mtud, None, 0, now, &config, None),
             path_counter: 0,
             allow_mtud,
             local_ip,
@@ -383,6 +385,7 @@ impl Connection {
             rem_cids: CidQueue::new(rem_cid),
             rng,
             stats: ConnectionStats::default(),
+            bandwidth_blocked_since: None,
             version,
         };
         if path_validated {
@@ -485,6 +488,16 @@ impl Connection {
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
         assert!(max_datagrams != 0);
+        if let Some(start) = self.bandwidth_blocked_since.take() {
+            self.stats.path.bandwidth_limited += now.saturating_duration_since(start);
+        }
+        let send_timing = self.path.congestion.send_timing();
+        let queued_timing = send_timing.as_ref().filter(|timing| {
+            let queued = self.streams.stream_has_send_data(timing.stream);
+            timing.poll_transmit(now, queued);
+            queued
+        });
+        let mut shared_reservation = 0;
         let max_datagrams = match self.config.enable_segmentation_offload {
             false => 1,
             true => max_datagrams,
@@ -558,6 +571,7 @@ impl Connection {
 
         let mut coalesce = true;
         let mut builder_storage: Option<PacketBuilder> = None;
+        let mut last_packet_number = None;
         let mut sent_frames = None;
         let mut pad_datagram = false;
         let mut pad_datagram_to_mtu = false;
@@ -659,23 +673,41 @@ impl Connection {
                         congestion_blocked = true;
                         // We continue instead of breaking here in order to avoid
                         // blocking loss probes queued for higher spaces.
+                        if space_id == SpaceId::Data
+                            && let Some(timing) = queued_timing
+                        {
+                            timing.blocked(now, SendBlock::Congestion);
+                        }
                         trace!("blocked by congestion control");
                         continue;
                     }
 
                     // Check whether the next datagram is blocked by pacing
                     let smoothed_rtt = self.path.rtt.get();
-                    if let Some(delay) = self.path.pacing.delay(
+                    let rate_cap = self.path.congestion.pacing_rate_limit();
+                    let pacing_window = self.path.congestion.window();
+                    if let Some(delay) = self.path.pacing.delay_with_cap(
                         smoothed_rtt,
                         bytes_to_send,
                         self.path.current_mtu(),
-                        self.path.congestion.window(),
+                        pacing_window,
+                        rate_cap,
                         now,
                     ) {
                         self.timers.set(Timer::Pacing, delay);
+                        if rate_cap.is_some_and(|cap| {
+                            (cap as f64) * smoothed_rtt.as_secs_f64() <= pacing_window as f64 * 1.25
+                        }) {
+                            self.bandwidth_blocked_since = Some(now);
+                        }
                         congestion_blocked = true;
                         // Loss probes should be subject to pacing, even though
                         // they are not congestion controlled.
+                        if space_id == SpaceId::Data
+                            && let Some(timing) = queued_timing
+                        {
+                            timing.blocked(now, SendBlock::Pacing);
+                        }
                         trace!("blocked by pacing");
                         break;
                     }
@@ -725,7 +757,10 @@ impl Connection {
                         builder.pad_to(segment_size as u16);
                     }
 
+                    last_packet_number = Some(builder.exact_number);
                     builder.finish_and_track(now, self, sent_frames.take(), buf);
+                    self.refund_shared_reservation(shared_reservation, buf.len() - datagram_start);
+                    shared_reservation = 0;
 
                     if num_datagrams == 1 {
                         // Set the segment size for this GSO batch to the size of the first UDP
@@ -760,6 +795,28 @@ impl Connection {
                             }
                         }
                     }
+                }
+
+                // ACK-only packets and connection shutdown can run even when the
+                // sending budget is exhausted. Data retransmissions use the budget.
+                if space_id == SpaceId::Data
+                    && ack_eliciting
+                    && !close
+                    && let Some(member) = self.path.congestion.shared_pacer()
+                {
+                    let frame_space =
+                        segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
+                    let interactive = self.interactive_data_pending(frame_space);
+                    if let Some(delay) = member.acquire(now, segment_size, interactive) {
+                        self.timers.set(Timer::Pacing, delay);
+                        if let Some(timing) = queued_timing {
+                            timing.blocked(now, SendBlock::SharedBudget);
+                        }
+                        self.bandwidth_blocked_since = Some(now);
+                        congestion_blocked = true;
+                        break;
+                    }
+                    shared_reservation = segment_size;
                 }
 
                 // Allocate space for another datagram
@@ -931,6 +988,7 @@ impl Connection {
                     }),
                     buf,
                 );
+                self.refund_shared_reservation(shared_reservation, buf.len());
                 self.stats.udp_tx.on_sent(1, buf.len());
                 return Some(Transmit {
                     destination: remote,
@@ -949,6 +1007,15 @@ impl Connection {
                 builder.exact_number,
                 num_datagrams > 1,
             );
+
+            if let Some(timing) = queued_timing
+                && sent
+                    .stream_frames
+                    .iter()
+                    .any(|frame| frame.id == timing.stream && !frame.offsets.is_empty())
+            {
+                timing.transmitted(now);
+            }
 
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
             // any other reason, there is a bug which leads to one component announcing write
@@ -1002,8 +1069,11 @@ impl Connection {
                 builder.pad_to(segment_size as u16);
             }
 
-            let last_packet_number = builder.exact_number;
+            last_packet_number = Some(builder.exact_number);
             builder.finish_and_track(now, self, sent_frames, buf);
+            self.refund_shared_reservation(shared_reservation, buf.len() - datagram_start);
+        }
+        if let Some(last_packet_number) = last_packet_number {
             self.path
                 .congestion
                 .on_sent(now, buf.len() as u64, last_packet_number);
@@ -1086,6 +1156,14 @@ impl Connection {
             },
             src_ip: self.local_ip,
         })
+    }
+
+    fn refund_shared_reservation(&self, reserved: usize, sent: usize) {
+        if reserved > sent
+            && let Some(member) = self.path.congestion.shared_pacer()
+        {
+            member.refund(reserved - sent);
+        }
     }
 
     /// Send PATH_CHALLENGE for a previous path if necessary
@@ -1368,7 +1446,9 @@ impl Connection {
         stats.path.rtt = self.path.rtt.get();
         stats.path.min_rtt = self.path.rtt.min();
         stats.path.cwnd = self.path.congestion.window();
-        stats.path.bandwidth_estimate = self.path.congestion.metrics().bandwidth_estimate;
+        let metrics = self.path.congestion.metrics();
+        stats.path.bandwidth_estimate = metrics.bandwidth_estimate;
+        stats.path.bandwidth_cap_bps = metrics.bandwidth_cap_bps;
         stats.path.current_mtu = self.path.mtud.current_mtu();
         stats.fec = self.fec.stats();
 
@@ -3469,6 +3549,7 @@ impl Connection {
                 self.path_counter,
                 now,
                 &self.config,
+                Some(&self.path),
             )
         };
         new_path.challenge = Some(self.rng.random());

@@ -225,6 +225,7 @@ impl ShadowQuicServer {
         incom: C,
         req_sender: Sender<ProxyRequest>,
         user_manager: Arc<dyn UserManager>,
+        download_groups: Arc<crate::squic::inbound::DownloadGroups>,
         fec_enabled: bool,
     ) -> Result<(), SError> {
         let _fec_guard = incom.register_fec_observer();
@@ -237,6 +238,7 @@ impl ShadowQuicServer {
             user_manager: Some(user_manager),
             fec_enabled,
         };
+        let _ = sq_conn.inner.download_groups.set(download_groups);
         let span = tracing::Span::current();
         span.record(
             "src",
@@ -283,12 +285,14 @@ impl Inbound for ShadowQuicServer {
             let cfg = self.user_manager.config.read().await;
             (cfg.tag.clone(), cfg.fec.enabled)
         };
+        let download_groups = Arc::new(crate::squic::inbound::DownloadGroups::default());
         let fut = async move {
             loop {
                 match QuicServer::accept(&endpoint).await {
                     Ok(conn) => {
                         let request_sender = request_sender.clone();
                         let user_manager = user_manager.clone();
+                        let download_groups = download_groups.clone();
                         let span = tracing::info_span!("inbound",
                             tag = %tag,
                             src = tracing::field::Empty,
@@ -301,6 +305,7 @@ impl Inbound for ShadowQuicServer {
                                     conn,
                                     request_sender,
                                     user_manager,
+                                    download_groups,
                                     fec_enabled,
                                 )
                                 .await

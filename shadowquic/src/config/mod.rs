@@ -271,6 +271,20 @@ impl Config {
                 }
             }
         }
+        for outbound in &self.outbounds {
+            if let OutboundCfg::ShadowQuic(cfg) = outbound
+                && cfg.max_upload_bandwidth.is_some_and(|bps| bps != 0)
+                && !matches!(
+                    cfg.congestion_control,
+                    CongestionControl::Bbr | CongestionControl::Bbr3
+                )
+            {
+                return Err(SError::InvalidConfig(format!(
+                    "outbound `{}` max-upload-bandwidth requires BBR congestion control",
+                    cfg.tag
+                )));
+            }
+        }
         // Tags are unique across all endpoint kinds: inbound, DNS, and outbound.
         let mut seen = self
             .inbounds
