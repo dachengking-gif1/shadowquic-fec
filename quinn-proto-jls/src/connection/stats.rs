@@ -63,7 +63,7 @@ pub struct FrameStats {
     pub fec_delivery: u64,
     /// Encoded FEC frame bytes, including source markers but not protected payload.
     pub fec_overhead_bytes: u64,
-    /// Encoded FEC_REPAIR frame bytes (a subset of fec_overhead_bytes).
+    /// Encoded FEC_REPAIR bytes. On TX also included in fec_overhead_bytes.
     pub fec_repair_bytes: u64,
 }
 
@@ -233,6 +233,28 @@ pub struct FecStats {
     pub efficiency_backoff_events: u64,
     /// Current efficiency guard scale applied to proactive bulk redundancy (0.0..=1.0)
     pub efficiency_scale: f32,
+    /// Consecutive time at the efficiency floor, through the last evaluated epoch.
+    pub efficiency_floor_ms: u64,
+    /// Whether the last epoch had sustained bulk send demand.
+    pub bulk_backlogged: bool,
+    /// Whether another shared-budget member offset a local delivery drop.
+    pub load_shift: bool,
+    /// New STREAM bytes delivered by the local decoder, excluding overlaps.
+    pub useful_stream_bytes: u64,
+    /// Transitions to a stronger RTT brake.
+    pub rtt_brakes: u64,
+    /// Actual efficiency cuts due to excess repair loss.
+    pub repair_backoffs: u64,
+    /// Actual efficiency cuts due to increasing repair cost without goodput growth.
+    pub plateau_backoffs: u64,
+    /// Nominal capped bulk redundancy before any adaptive correction.
+    pub raw_target: f32,
+    /// Main reason for the current bulk target.
+    pub bulk_reason: &'static str,
+    /// Last applied v4 feedback multiplier for bulk data only.
+    pub feedback_scale: f32,
+    /// Whether the last receiver interval had sufficient samples.
+    pub feedback_ready: bool,
     /// Current EWMA physical loss estimate (0.0..=1.0)
     pub loss_ewma: f32,
     /// Current adaptive/fixed target repair redundancy ratio

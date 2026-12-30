@@ -540,7 +540,18 @@ async fn fec_stats_route_returns_snapshot_and_rejects_post() {
     ] {
         assert!(body.get(key).is_some(), "missing fec_stats field: {key}");
     }
+    assert!(body["bulk_control"].is_array());
     let metrics = &body["metrics"];
+    for key in [
+        "useful_stream_rx_bytes",
+        "fec_repair_rx_bytes",
+        "repair_loss_backoffs",
+        "plateau_backoffs",
+        "rtt_brakes",
+    ] {
+        assert!(metrics[key].is_u64(), "missing {key}");
+    }
+    assert!(metrics.get("local_repair_yield").is_some());
     assert!(metrics["udp_tx_bytes"].is_u64());
     assert!(metrics["fec_overhead_tx_bytes"].is_u64());
     assert!(metrics["fec_repair_tx_bytes"].is_u64());

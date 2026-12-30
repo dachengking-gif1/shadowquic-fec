@@ -488,6 +488,7 @@ impl Connection {
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
         assert!(max_datagrams != 0);
+        self.fec.expire_delivery(now);
         if let Some(start) = self.bandwidth_blocked_since.take() {
             self.stats.path.bandwidth_limited += now.saturating_duration_since(start);
         }
@@ -1852,6 +1853,10 @@ impl Connection {
             }
         }
 
+        if info.ack_eliciting {
+            self.fec
+                .observe_load(&info, self.path.congestion.shared_pacer(), true);
+        }
         for frame in info.stream_frames {
             self.streams.received_ack_of(frame);
         }
@@ -2026,6 +2031,8 @@ impl Connection {
                         .fec_source_id
                         .is_some_and(|sid| self.fec.is_confirmed_recovered(sid));
                 if pn_space == SpaceId::Data && info.ack_eliciting {
+                    self.fec
+                        .observe_load(&info, self.path.congestion.shared_pacer(), false);
                     self.fec.on_physical_loss(
                         now,
                         u64::from(info.size),
@@ -3429,6 +3436,7 @@ impl Connection {
                             "unexpected FEC_REPAIR frame",
                         ));
                     }
+                    self.stats.frame_rx.fec_repair_bytes += frame_size as u64;
                     self.fec.on_peer_fec_seen();
                     recovered_fec_payloads.extend(
                         self.fec
@@ -3477,7 +3485,7 @@ impl Connection {
                             "unexpected FEC_DELIVERY frame",
                         ));
                     }
-                    self.fec.on_delivery_received(report);
+                    self.fec.on_delivery_received(now, report);
                 }
                 Frame::FecV3Announce => {
                     if !self.fec.rx_enabled() {
@@ -4698,7 +4706,7 @@ impl Connection {
         }
         let payload_len = payload.len();
         let mut has_stream_data = false;
-        let mut timely = false;
+        let mut useful_bytes = 0;
         let mut frames = frame::Iter::new(payload)?;
         while let Some((result, frame_size)) = frames.next_with_size() {
             let frame = result?;
@@ -4708,7 +4716,7 @@ impl Connection {
                     has_stream_data |= !frame.data.is_empty();
                     if self
                         .streams
-                        .received_with_delivery(frame, payload_len, Some(&mut timely))?
+                        .received_with_delivery(frame, payload_len, Some(&mut useful_bytes))?
                         .should_transmit()
                     {
                         self.spaces[SpaceId::Data].pending.max_data = true;
@@ -4748,7 +4756,7 @@ impl Connection {
             }
         }
         if has_stream_data {
-            self.fec.decoder.record_stream_recovery(timely);
+            self.fec.decoder.record_stream_recovery(useful_bytes);
         }
         Ok(())
     }

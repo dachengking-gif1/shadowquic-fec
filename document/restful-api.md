@@ -231,6 +231,30 @@ report or idle connection can delay or omit the last update.
   numerator excludes protected data, unrelated padding and transport headers.
   Repair frame bytes are also reported separately.
 
+`bulk_control` lists active FEC senders by process-local `connection` ID. Each
+entry pairs `raw_target` and `target` on the same path with `efficiency_scale`,
+`feedback_scale`, `feedback_ready` and the primary `reason` (`fixed`,
+`below_threshold`, `no_delivery`, `rtt_stop`, `rtt_brake`, `policer`, `repair_loss`,
+`goodput_plateau`, `recovering`, `delivery_probe`, `delivery_trim` or `baseline`).
+`bulk_backlogged` indicates sustained bulk demand in the last evaluated interval.
+`load_shift` flags a local delivery drop offset by other members of the same
+shared pacing budget. Neither is a direct measurement of network congestion.
+`efficiency_floor_ms` measures continuous time at the 0.2 efficiency floor through
+the last evaluated interval (zero on entry, after recovery, idle reset or migration).
+These are controller decisions, not measured utilization. Feedback expires on
+the next transmit poll after six seconds without a fresh interval.
+
+`metrics` also includes `rtt_brakes` (entries into stronger RTT braking),
+`repair_loss_backoffs` and `plateau_backoffs` (actual efficiency cuts), plus
+`useful_stream_rx_bytes` (new local STREAM bytes from decoding, excluding
+previously received ranges), `fec_repair_rx_bytes` (received repair frames) and
+`local_repair_yield` (the former divided by the latter, null without repairs).
+On a server this byte ratio measures **upload only**, not downstream benefit:
+v4 reports source counts, not byte counts. It excludes DATAGRAM benefits and
+is not a measurement of retransmission savings. To inspect download byte yield
+for an active echo probe, run `shadowquic diag` on the client. It reports the
+local byte deltas over the probe interval when repair frames arrive.
+
 `GET /api/v1/fec_history` returns `{"samples": [...]}` with up to `1440`
 60-second entries (24 hours). Each sample contains:
 `ts_unix`, `active_connections`, `active_fec_connections`, `max_loss_ewma`,

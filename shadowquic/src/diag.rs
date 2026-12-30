@@ -43,6 +43,8 @@ struct ProbeReport {
     packets_lost: u64,
     loss_rate: f64,
     fec_loss_ewma: f64,
+    repair_rx_bytes: u64,
+    useful_stream_rx_bytes: u64,
     bandwidth_estimate_bps: Option<u64>,
     peer_stats: Option<String>,
     echo_error: Option<String>,
@@ -246,6 +248,14 @@ async fn probe_address(
         packets_lost: lost_packets,
         loss_rate,
         fec_loss_ewma: f64::from(after.fec.loss_ewma),
+        repair_rx_bytes: after
+            .frame_rx
+            .fec_repair_bytes
+            .saturating_sub(before.frame_rx.fec_repair_bytes),
+        useful_stream_rx_bytes: after
+            .fec
+            .useful_stream_bytes
+            .saturating_sub(before.fec.useful_stream_bytes),
         bandwidth_estimate_bps: after.path.bandwidth_estimate,
         peer_stats,
         echo_error,
@@ -276,6 +286,14 @@ fn print_report(report: &ProbeReport) {
             report.packets_lost,
             report.loss_percent(),
             report.fec_loss_ewma * 100.0
+        );
+    }
+    if report.repair_rx_bytes > 0 {
+        println!(
+            "    下行修复收益：新增 STREAM 数据 {} 字节 / 收到修复帧 {} 字节（{:.2}%）",
+            report.useful_stream_rx_bytes,
+            report.repair_rx_bytes,
+            report.useful_stream_rx_bytes as f64 * 100.0 / report.repair_rx_bytes as f64
         );
     }
     if let Some(peer) = &report.peer_stats {
@@ -463,6 +481,8 @@ mod tests {
             packets_lost: (1000.0 * loss) as u64,
             loss_rate: loss,
             fec_loss_ewma: loss,
+            repair_rx_bytes: 0,
+            useful_stream_rx_bytes: 0,
             bandwidth_estimate_bps: Some(300_000_000),
             peer_stats: None,
             echo_error: None,

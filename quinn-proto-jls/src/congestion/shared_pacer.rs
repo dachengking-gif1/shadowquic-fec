@@ -26,6 +26,8 @@ const BULK_TURN: Duration = if cfg!(windows) {
 pub struct SharedPacer {
     rate_bps: u64,
     next_id: AtomicU64,
+    // ACKed non-repair bytes, sampled independently by each member's FEC epochs.
+    delivered: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -49,6 +51,7 @@ impl SharedPacer {
         (rate_bps > 0).then(|| Self {
             rate_bps,
             next_id: AtomicU64::new(0),
+            delivered: AtomicU64::new(0),
             state: Mutex::default(),
         })
     }
@@ -67,6 +70,18 @@ impl SharedPacer {
 }
 
 impl SharedPacerMember {
+    /// Publish non-repair delivery without taking the pacing lock or consuming credit.
+    pub(crate) fn record_delivery(&self, bytes: u64) -> u64 {
+        if bytes == 0 {
+            self.group.delivered.load(Ordering::Relaxed)
+        } else {
+            self.group
+                .delivered
+                .fetch_add(bytes, Ordering::Relaxed)
+                .wrapping_add(bytes)
+        }
+    }
+
     pub(super) fn belongs_to(&self, group: &Arc<SharedPacer>) -> bool {
         Arc::ptr_eq(&self.group, group)
     }
@@ -169,6 +184,18 @@ impl Drop for SharedPacerMember {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivered_bytes_are_shared_only_within_one_budget() {
+        let pacer = Arc::new(SharedPacer::new(8_000_000).unwrap());
+        let a = pacer.join();
+        let b = pacer.join();
+        let other = Arc::new(SharedPacer::new(8_000_000).unwrap()).join();
+        assert_eq!(a.record_delivery(1200), 1200);
+        assert_eq!(b.record_delivery(800), 2000);
+        assert_eq!(a.record_delivery(0), 2000);
+        assert_eq!(other.record_delivery(0), 0);
+    }
 
     #[test]
     fn bulk_senders_share_refills_and_leave_credit_for_interactive_packets() {

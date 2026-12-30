@@ -16,6 +16,7 @@ use crate::{
     frame::{FecDelivery, FecFeedback, FecRepair, FecTelemetry},
 };
 
+mod adaptive;
 pub(super) mod gf256;
 
 /// Maximum queued repair frames awaiting transmission.
@@ -223,7 +224,7 @@ pub(super) struct FecController {
     policer_backoff_events: u64,
     efficiency_scale: f32,
     efficiency_hold_epochs: u8,
-    efficiency_backoff_events: u64,
+    adaptive: adaptive::Adaptive,
     repair_packets_lost: u64,
     repair_packet_rate: f32,
     repair_loss_rate: f32,
@@ -262,7 +263,7 @@ impl FecController {
             policer_backoff_events: 0,
             efficiency_scale: 1.0,
             efficiency_hold_epochs: 0,
-            efficiency_backoff_events: 0,
+            adaptive: adaptive::Adaptive::default(),
             repair_packets_lost: 0,
             repair_packet_rate: 0.0,
             repair_loss_rate: 0.0,
@@ -282,6 +283,7 @@ impl FecController {
         min_rtt: Duration,
         is_repair: bool,
     ) {
+        self.adaptive.no_delivery = false;
         self.loss_ewma *= 0.96;
         self.consecutive_losses = 0;
         self.burst_hold_packets = self.burst_hold_packets.saturating_sub(1);
@@ -410,6 +412,8 @@ impl FecController {
         self.effective_goodput_bps = (goodput_rate * 8.0).min(u64::MAX as f32) as u64;
 
         if elapsed > POLICER_MAX_EPOCH_GAP {
+            self.adaptive.reset_path();
+            self.policer_hold_epochs = 0;
             self.prev_send_rate = 0.0;
             self.prev_delivery_rate = 0.0;
             self.prev_loss_rate = 0.0;
@@ -453,55 +457,15 @@ impl FecController {
             }
 
             if self.mode == FecMode::Adaptive {
-                let repair_loss_high = repair_packets >= EFFICIENCY_MIN_REPAIR_PACKETS
-                    && (repair_loss_rate >= EFFICIENCY_REPAIR_LOSS_RATE
-                        || (repair_loss_rate >= EFFICIENCY_REPAIR_LOSS_FLOOR
-                            && nonrepair_packets > 0
-                            && (nonrepair_loss == 0.0
-                                || repair_loss_rate
-                                    >= nonrepair_loss * EFFICIENCY_REPAIR_LOSS_RATIO)));
-                let repair_growing = repair_packets >= EFFICIENCY_MIN_REPAIR_PACKETS
-                    && self.prev_repair_packet_rate > 0.0
-                    && (repair_packet_rate
-                        >= self.prev_repair_packet_rate + EFFICIENCY_REPAIR_GROWTH_MIN
-                        || (self.prev_repair_rate > 0.0
-                            && repair_rate
-                                >= self.prev_repair_rate * EFFICIENCY_REPAIR_RATE_GROWTH_RATIO));
-                let goodput_plateau = self.prev_goodput_rate > 0.0
-                    && goodput_rate <= self.prev_goodput_rate * EFFICIENCY_GOODPUT_PLATEAU_RATIO;
-                let repair_elevated =
-                    repair_growing || repair_packet_rate >= EFFICIENCY_HIGH_REPAIR_RATE;
-                let inefficient = repair_loss_high || (goodput_plateau && repair_elevated);
-                if inefficient {
-                    self.efficiency_backoff_events =
-                        self.efficiency_backoff_events.saturating_add(1);
-                    self.efficiency_scale = if self.efficiency_scale > 0.5 {
-                        0.5
-                    } else if self.efficiency_scale > 0.25 {
-                        0.25
-                    } else {
-                        0.0
-                    };
-                    self.efficiency_hold_epochs = 2;
-                } else if self.efficiency_hold_epochs > 0 {
-                    self.efficiency_hold_epochs -= 1;
-                } else if self.efficiency_scale < 1.0 {
-                    let goodput_improving = self.prev_goodput_rate > 0.0
-                        && goodput_rate
-                            >= self.prev_goodput_rate * EFFICIENCY_GOODPUT_RECOVERY_RATIO;
-                    if goodput_improving || epoch_loss < 0.03 {
-                        self.efficiency_scale = (self.efficiency_scale + 0.25).min(1.0);
-                    }
-                }
+                self.evaluate_repairs(now, elapsed, nonrepair_loss, repair_rate, goodput_rate);
             }
+            self.prev_send_rate = send_rate;
+            self.prev_delivery_rate = delivery_rate;
+            self.prev_loss_rate = epoch_loss;
+            self.prev_goodput_rate = goodput_rate;
+            self.prev_repair_packet_rate = repair_packet_rate;
+            self.prev_repair_rate = repair_rate;
         }
-
-        self.prev_send_rate = send_rate;
-        self.prev_delivery_rate = delivery_rate;
-        self.prev_loss_rate = epoch_loss;
-        self.prev_goodput_rate = goodput_rate;
-        self.prev_repair_packet_rate = repair_packet_rate;
-        self.prev_repair_rate = repair_rate;
         self.epoch_start = Some(now);
         self.epoch_acked_bytes = 0;
         self.epoch_lost_bytes = 0;
@@ -513,11 +477,15 @@ impl FecController {
     }
 
     fn update_rtt(&mut self, smoothed_rtt: Duration, min_rtt: Duration) {
+        let previous = self.rtt_brake();
         if smoothed_rtt > Duration::ZERO {
             self.latest_rtt = smoothed_rtt;
         }
         if min_rtt > Duration::ZERO {
             self.min_rtt = min_rtt;
+        }
+        if self.mode == FecMode::Adaptive && self.rtt_brake() < previous {
+            self.adaptive.rtt_brakes += 1;
         }
     }
 
@@ -550,7 +518,9 @@ impl FecController {
     }
 
     pub(super) fn efficiency_backoff_events(&self) -> u64 {
-        self.efficiency_backoff_events
+        self.adaptive
+            .repair_backoffs
+            .saturating_add(self.adaptive.plateau_backoffs)
     }
 
     pub(super) fn efficiency_scale(&self) -> f32 {
@@ -565,6 +535,7 @@ impl FecController {
     }
 
     pub(super) fn on_path_migrated(&mut self) {
+        self.adaptive.reset_path();
         self.latest_rtt = Duration::ZERO;
         self.min_rtt = Duration::ZERO;
         self.loss_ewma *= 0.5;
@@ -598,39 +569,36 @@ impl FecController {
         self.target_redundancy_for(false)
     }
 
-    pub(super) fn target_redundancy_for(&self, is_interactive: bool) -> f32 {
-        match self.mode {
-            FecMode::Fixed => self.fixed_redundancy.min(self.max_redundancy),
-            FecMode::Adaptive => {
-                let (floor, mult) = if is_interactive {
-                    (INTERACTIVE_LOSS_FLOOR, 1.6)
-                } else {
-                    (0.02, 1.25)
-                };
-                if self.loss_ewma < floor {
-                    return 0.0;
-                }
-                let mut raw = (self.loss_ewma * mult).min(self.max_redundancy);
-                if self.min_rtt > Duration::ZERO && self.latest_rtt > Duration::ZERO {
-                    let ratio = self.latest_rtt.as_secs_f32() / self.min_rtt.as_secs_f32();
-                    if ratio > 2.0 {
-                        return 0.0;
-                    }
-                    if ratio > 1.5 {
-                        raw *= 0.5;
-                    }
-                }
-                if self.policer_scale <= 0.0 {
-                    return 0.0;
-                }
-                let pscale = if is_interactive {
-                    self.policer_scale.max(0.5)
-                } else {
-                    self.policer_scale * self.efficiency_scale
-                };
-                raw * pscale
-            }
+    fn raw_target(&self, interactive: bool) -> f32 {
+        if self.mode == FecMode::Fixed {
+            return self.fixed_redundancy.min(self.max_redundancy);
         }
+        let (floor, mult) = if interactive {
+            (INTERACTIVE_LOSS_FLOOR, 1.6)
+        } else {
+            (0.02, 1.25)
+        };
+        if self.loss_ewma < floor {
+            0.0
+        } else {
+            (self.loss_ewma * mult).min(self.max_redundancy)
+        }
+    }
+
+    pub(super) fn target_redundancy_for(&self, is_interactive: bool) -> f32 {
+        let raw = self.raw_target(is_interactive);
+        if self.mode == FecMode::Fixed || raw == 0.0 {
+            return raw;
+        }
+        if self.policer_scale <= 0.0 || (!is_interactive && self.adaptive.no_delivery) {
+            return 0.0;
+        }
+        let scale = if is_interactive {
+            self.policer_scale.max(0.5)
+        } else {
+            self.policer_scale * self.efficiency_scale * self.feedback_scale()
+        };
+        (raw * self.rtt_brake() * scale).min(self.max_redundancy)
     }
 }
 
@@ -1263,6 +1231,7 @@ pub(super) struct FecDecoder {
     residual_sources: u64,
     recovered_stream_sources: u64,
     timely_stream_sources: u64,
+    useful_stream_bytes: u64,
     max_seen_id: Option<u64>,
     received: BTreeMap<u64, Vec<u8>>,
     delivered_ids: BTreeSet<u64>,
@@ -1281,6 +1250,7 @@ impl FecDecoder {
             residual_sources: 0,
             recovered_stream_sources: 0,
             timely_stream_sources: 0,
+            useful_stream_bytes: 0,
             max_seen_id: None,
             received: BTreeMap::new(),
             delivered_ids: BTreeSet::new(),
@@ -1456,9 +1426,10 @@ impl FecDecoder {
         }
     }
 
-    pub(super) fn record_stream_recovery(&mut self, timely: bool) {
+    pub(super) fn record_stream_recovery(&mut self, useful_bytes: u64) {
         self.recovered_stream_sources += 1;
-        self.timely_stream_sources += u64::from(timely);
+        self.timely_stream_sources += u64::from(useful_bytes > 0);
+        self.useful_stream_bytes = self.useful_stream_bytes.saturating_add(useful_bytes);
     }
 
     fn advance_and_prune(&mut self) {
@@ -1734,13 +1705,18 @@ impl FecState {
         Some(current)
     }
 
-    pub(super) fn on_delivery_received(&mut self, report: FecDelivery) {
+    pub(super) fn expire_delivery(&mut self, now: Instant) {
+        self.controller.adaptive.expire(now);
+    }
+
+    pub(super) fn on_delivery_received(&mut self, now: Instant, report: FecDelivery) {
         // Ignore reordered reports and impossible increments, including a
         // numerator growing faster than its denominator between samples.
         let prev = self.peer_delivery.unwrap_or_default();
         let sent = self.encoder.next_source_id();
-        if report.finalized_sources > sent
-            || report.recovered_stream_sources > sent
+        if report == prev
+            || report.finalized_sources > sent
+            || report.recovered_stream_sources > sent.saturating_sub(report.residual_sources)
             || report.finalized_sources < prev.finalized_sources
             || report.residual_sources < prev.residual_sources
             || report.recovered_stream_sources < prev.recovered_stream_sources
@@ -1752,6 +1728,7 @@ impl FecState {
         {
             return;
         }
+        self.controller.observe_delivery(now, report);
         self.peer_delivery = Some(report);
     }
 
@@ -1988,8 +1965,22 @@ impl FecState {
             repair_packet_rate: self.controller.repair_packet_rate(),
             repair_loss_rate: self.controller.repair_loss_rate(),
             effective_goodput_bps: self.controller.effective_goodput_bps(),
+            useful_stream_bytes: self.decoder.useful_stream_bytes,
+            rtt_brakes: self.controller.adaptive.rtt_brakes,
+            repair_backoffs: self.controller.adaptive.repair_backoffs,
+            plateau_backoffs: self.controller.adaptive.plateau_backoffs,
+            raw_target: self.controller.raw_target(false),
+            bulk_reason: self.controller.bulk_reason(),
+            feedback_scale: self.controller.feedback_scale(),
+            feedback_ready: self.controller.feedback_ready(),
             efficiency_backoff_events: self.controller.efficiency_backoff_events(),
             efficiency_scale: self.controller.efficiency_scale(),
+            efficiency_floor_ms: self
+                .controller
+                .adaptive
+                .floor_ms(self.controller.epoch_start),
+            bulk_backlogged: self.controller.adaptive.backlogged,
+            load_shift: self.controller.adaptive.load_shift,
             loss_ewma: self.controller.loss_rate(),
             target_redundancy: if self.tx_active() {
                 self.controller.target_redundancy()
@@ -2456,12 +2447,44 @@ mod tests {
         pkt_bytes: u64,
         rtt: Duration,
     ) -> Instant {
+        feed_epoch_with_demand(
+            ctrl,
+            start,
+            duration_ms,
+            data_acked,
+            data_lost,
+            repair_acked,
+            repair_lost,
+            pkt_bytes,
+            rtt,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn feed_epoch_with_demand(
+        ctrl: &mut FecController,
+        start: Instant,
+        duration_ms: u64,
+        data_acked: u32,
+        data_lost: u32,
+        repair_acked: u32,
+        repair_lost: u32,
+        pkt_bytes: u64,
+        rtt: Duration,
+        backlogged: bool,
+    ) -> Instant {
         let total = data_acked + data_lost + repair_acked + repair_lost;
         let end = start + Duration::from_millis(duration_ms);
         let data_lost_end = data_acked + data_lost;
         let repair_acked_end = data_lost_end + repair_acked;
         for i in 0..total {
             let t = if i + 1 == total { end } else { start };
+            if i < data_lost_end {
+                let sent = start
+                    + Duration::from_millis(duration_ms * u64::from(i) / u64::from(data_lost_end));
+                ctrl.adaptive.record_load(sent, backlogged, None, 0);
+            }
             if i < data_acked {
                 ctrl.on_physical_ack(t, pkt_bytes, rtt, rtt, false);
             } else if i < data_lost_end {
@@ -2473,6 +2496,326 @@ mod tests {
             }
         }
         end
+    }
+
+    #[test]
+    fn light_demand_and_a_single_send_burst_do_not_justify_plateau_cuts() {
+        let mut ctrl = FecController::new(&test_cfg(FecMode::Adaptive));
+        let rtt = Duration::from_millis(100);
+        let mut t = feed_mixed_epoch(&mut ctrl, Instant::now(), 600, 80, 0, 8, 0, 1200, rtt);
+        for (data, repairs) in [(50, 12), (32, 16), (24, 20)] {
+            // Even a full burst with a queue at one instant is not sustained load.
+            for _ in 0..data {
+                ctrl.adaptive.record_load(t, true, None, 0);
+            }
+            t = feed_epoch_with_demand(&mut ctrl, t, 600, data, 0, repairs, 0, 1200, rtt, false);
+            assert!(!ctrl.adaptive.backlogged);
+            assert_eq!(ctrl.efficiency_scale(), 1.0);
+        }
+        // Selective loss still has authority on a quiet path.
+        feed_epoch_with_demand(&mut ctrl, t, 600, 24, 0, 0, 12, 1200, rtt, false);
+        assert_eq!(ctrl.adaptive.plateau_backoffs, 0);
+        assert_eq!(ctrl.adaptive.repair_backoffs, 1);
+    }
+
+    #[test]
+    fn shared_budget_shift_requires_other_senders_to_offset_the_local_drop() {
+        let rtt = Duration::from_millis(100);
+        for (peer_packets, shift) in [(40, true), (20, false)] {
+            let mut ctrl = FecController::new(&test_cfg(FecMode::Adaptive));
+            let start = Instant::now();
+            // First epoch: this sender delivers 80 packets and its peer 20.
+            ctrl.adaptive.record_load(start, false, Some(0), 0);
+            ctrl.adaptive.record_load(start, false, Some(100 * 1200), 0);
+            let t = feed_mixed_epoch(&mut ctrl, start, 600, 80, 0, 8, 0, 1200, rtt);
+            ctrl.adaptive
+                .record_load(t, false, Some((100 + 60 + peer_packets) * 1200), 0);
+            feed_mixed_epoch(&mut ctrl, t, 600, 60, 0, 16, 0, 1200, rtt);
+            assert!(ctrl.adaptive.backlogged);
+            assert_eq!(ctrl.adaptive.load_shift, shift);
+            assert_eq!(ctrl.efficiency_scale(), if shift { 1.0 } else { 0.5 });
+            ctrl.on_path_migrated();
+            assert!(!ctrl.adaptive.load_shift);
+            assert!(!ctrl.adaptive.backlogged);
+        }
+    }
+
+    #[test]
+    fn rising_share_without_additional_repairs_is_not_pressure() {
+        let mut ctrl = FecController::new(&test_cfg(FecMode::Adaptive));
+        let mut t = Instant::now();
+        for data in [80, 60, 40, 28] {
+            t = feed_mixed_epoch(
+                &mut ctrl,
+                t,
+                600,
+                data,
+                0,
+                12,
+                0,
+                1200,
+                Duration::from_millis(100),
+            );
+        }
+        assert_eq!(ctrl.efficiency_backoff_events(), 0);
+    }
+
+    #[test]
+    fn tentative_recovery_rolls_back_on_higher_data_loss_or_queueing() {
+        for queueing in [false, true] {
+            let mut ctrl = FecController::new(&test_cfg(FecMode::Adaptive));
+            ctrl.efficiency_scale = 0.4;
+            let rtt = Duration::from_millis(100);
+            let t = feed_epoch_with_demand(
+                &mut ctrl,
+                Instant::now(),
+                600,
+                40,
+                0,
+                4,
+                0,
+                1200,
+                rtt,
+                false,
+            );
+            assert!((ctrl.efficiency_scale() - 0.45).abs() < 1e-6);
+            if queueing {
+                for i in 0..40 {
+                    ctrl.on_physical_ack(
+                        t + Duration::from_millis(i * 20),
+                        1200,
+                        rtt * 2,
+                        rtt,
+                        false,
+                    );
+                }
+            } else {
+                feed_epoch_with_demand(&mut ctrl, t, 600, 34, 6, 4, 0, 1200, rtt, false);
+            }
+            assert_eq!(ctrl.efficiency_scale(), 0.4);
+            assert_eq!(ctrl.efficiency_hold_epochs, 2);
+        }
+    }
+
+    #[test]
+    fn quiet_recovery_measures_floor_and_rolls_back_failed_probe() {
+        let mut ctrl = FecController::new(&test_cfg(FecMode::Adaptive));
+        let rtt = Duration::from_millis(100);
+        let mut t = Instant::now();
+        for _ in 0..3 {
+            t = feed_epoch_with_demand(&mut ctrl, t, 600, 40, 0, 0, 12, 1200, rtt, false);
+        }
+        assert_eq!(ctrl.efficiency_scale(), 0.2);
+        for data in [35, 30] {
+            t = feed_epoch_with_demand(&mut ctrl, t, 600, data, 0, 4, 0, 1200, rtt, false);
+        }
+        assert_eq!(ctrl.adaptive.floor_ms(ctrl.epoch_start), 1200);
+        t = feed_epoch_with_demand(&mut ctrl, t, 600, 24, 0, 4, 0, 1200, rtt, false);
+        assert_eq!(ctrl.efficiency_scale(), 0.25);
+        assert_eq!(ctrl.adaptive.floor_ms(ctrl.epoch_start), 0);
+        // ACKs for repair packets alone cannot validate the trial.
+        t = feed_epoch_with_demand(&mut ctrl, t, 600, 0, 20, 4, 0, 1200, rtt, false);
+        assert_eq!(ctrl.efficiency_scale(), 0.2);
+        for i in 0..36 {
+            t = feed_epoch_with_demand(&mut ctrl, t, 600, 24, 0, 4, 0, 1200, rtt, false);
+            if i < 2 {
+                assert_eq!(ctrl.efficiency_scale(), 0.2);
+            }
+            if i == 2 || i == 3 {
+                assert_eq!(ctrl.efficiency_scale(), 0.25);
+            }
+        }
+        assert_eq!(ctrl.efficiency_scale(), 1.0);
+        assert_eq!(ctrl.adaptive.floor_ms(ctrl.epoch_start), 0);
+    }
+
+    #[test]
+    fn uniform_loss_does_not_disable_bulk_but_selective_loss_does_back_off() {
+        let mut ctrl = FecController::new(&test_cfg(FecMode::Adaptive));
+        let rtt = Duration::from_millis(100);
+        let mut t = Instant::now();
+        // 25% loss on both data and repair, flat goodput, 20% repair share.
+        for _ in 0..10 {
+            t = feed_mixed_epoch(&mut ctrl, t, 600, 60, 20, 15, 5, 1200, rtt);
+            assert_eq!(ctrl.efficiency_scale(), 1.0);
+            assert!(ctrl.target_redundancy() > 0.0);
+        }
+        // A single bad repair epoch should not lock out protection.
+        t = feed_mixed_epoch(&mut ctrl, t, 600, 60, 20, 10, 10, 1200, rtt);
+        assert_eq!(ctrl.efficiency_backoff_events(), 0);
+        t = feed_mixed_epoch(&mut ctrl, t, 600, 60, 20, 15, 5, 1200, rtt);
+        for i in 0..8 {
+            t = feed_mixed_epoch(&mut ctrl, t, 600, 60, 20, 10, 10, 1200, rtt);
+            if i == 0 {
+                assert_eq!(ctrl.efficiency_scale(), 1.0);
+            }
+            if i == 1 {
+                assert_eq!(ctrl.efficiency_scale(), 0.8);
+            }
+        }
+        assert_eq!(ctrl.bulk_reason(), "repair_loss");
+        assert_eq!(ctrl.adaptive.repair_backoffs, 4);
+        assert!(ctrl.efficiency_scale() >= 0.2);
+        for i in 0..11 {
+            t = feed_mixed_epoch(&mut ctrl, t, 600, 60, 20, 15, 5, 1200, rtt);
+            if i < 2 {
+                assert!((ctrl.efficiency_scale() - 0.2).abs() < 1e-5);
+            }
+        }
+        assert_eq!(ctrl.efficiency_scale(), 1.0);
+        assert_eq!(ctrl.bulk_reason(), "baseline");
+    }
+
+    #[test]
+    fn missing_all_acknowledgements_pauses_bulk_until_delivery_resumes() {
+        let mut ctrl = FecController::new(&test_cfg(FecMode::Adaptive));
+        let rtt = Duration::from_millis(100);
+        let t = feed_mixed_epoch(&mut ctrl, Instant::now(), 600, 0, 40, 0, 10, 1200, rtt);
+        assert_eq!(ctrl.bulk_reason(), "no_delivery");
+        assert_eq!(ctrl.target_redundancy(), 0.0);
+        assert!(ctrl.target_redundancy_for(true) > 0.0);
+        ctrl.on_physical_ack(t, 1200, rtt, rtt, false);
+        assert!(ctrl.target_redundancy() > 0.0);
+    }
+
+    #[test]
+    fn repeated_extra_repairs_without_goodput_growth_reduce_bulk_only() {
+        let mut ctrl = FecController::new(&test_cfg(FecMode::Adaptive));
+        let mut t = Instant::now();
+        for repairs in [8, 12, 16] {
+            t = feed_mixed_epoch(
+                &mut ctrl,
+                t,
+                600,
+                60,
+                0,
+                repairs,
+                0,
+                1200,
+                Duration::from_millis(100),
+            );
+        }
+        ctrl.loss_ewma = 0.1;
+        assert_eq!(ctrl.bulk_reason(), "goodput_plateau");
+        assert_eq!(ctrl.adaptive.plateau_backoffs, 1);
+        assert!((ctrl.target_redundancy_for(true) - 0.16).abs() < 1e-6);
+        assert!((ctrl.target_redundancy() - 0.10).abs() < 1e-6);
+        // Do not compare the first post-idle epoch against pre-idle throughput.
+        feed_mixed_epoch(
+            &mut ctrl,
+            t,
+            8000,
+            50,
+            0,
+            20,
+            0,
+            1200,
+            Duration::from_millis(100),
+        );
+        assert_eq!(ctrl.prev_goodput_rate, 0.0);
+        assert_eq!(ctrl.efficiency_backoff_events(), 1);
+    }
+
+    fn report(n: u64) -> FecDelivery {
+        FecDelivery {
+            finalized_sources: 200 * n,
+            residual_sources: 20 * n,
+            recovered_stream_sources: 10 * n,
+            timely_stream_sources: 9 * n,
+        }
+    }
+
+    #[test]
+    fn delivery_probe_is_bounded_fresh_and_subordinate_to_congestion() {
+        let mut state = FecState::new(Some(&test_cfg(FecMode::Adaptive)), false);
+        state.on_peer_v3_seen();
+        state.encoder.next_source_id = 5000;
+        let rtt = Duration::from_millis(100);
+        let t = feed_mixed_epoch(
+            &mut state.controller,
+            Instant::now(),
+            600,
+            60,
+            10,
+            10,
+            1,
+            1200,
+            rtt,
+        );
+        state.controller.loss_ewma = 0.1;
+        let at = |n| t + Duration::from_secs(n);
+        state.on_delivery_received(at(0), report(1));
+        assert!(!state.stats().feedback_ready);
+        state.on_delivery_received(at(2), report(2));
+        assert_eq!(state.stats().feedback_scale, 1.05);
+        state.on_delivery_received(at(2), report(3));
+        assert_eq!(state.stats().feedback_scale, 1.05);
+        state.on_delivery_received(at(4), report(4));
+        state.on_delivery_received(at(6), report(5));
+        assert_eq!(state.stats().feedback_scale, 1.10);
+        assert_eq!(state.stats().bulk_reason, "delivery_probe");
+        assert!((state.stats().target_redundancy - 0.1375).abs() < 1e-6);
+        assert!((state.controller.target_redundancy_for(true) - 0.16).abs() < 1e-6);
+        state.controller.loss_ewma = 0.8;
+        assert_eq!(state.stats().target_redundancy, 0.50);
+        state.controller.update_rtt(Duration::from_millis(160), rtt);
+        assert_eq!(state.stats().feedback_scale, 1.0);
+        assert_eq!(state.stats().target_redundancy, 0.25);
+        state.controller.update_rtt(Duration::from_millis(225), rtt);
+        state.controller.update_rtt(Duration::from_millis(225), rtt);
+        assert_eq!(state.stats().target_redundancy, 0.0);
+        assert_eq!(state.stats().rtt_brakes, 2);
+        assert_eq!(state.stats().bulk_reason, "rtt_stop");
+        state.controller.update_rtt(rtt, rtt);
+        state.controller.policer_scale = 0.5;
+        assert_eq!(state.stats().feedback_scale, 1.0);
+        state.controller.policer_scale = 1.0;
+        // Neither duplicate nor stale reports may extend the useful lifetime.
+        state.on_delivery_received(at(11), report(5));
+        state.on_delivery_received(at(12), report(2));
+        state.expire_delivery(at(13));
+        assert!(!state.stats().feedback_ready);
+        assert_eq!(state.stats().feedback_scale, 1.0);
+        state.on_delivery_received(at(14), report(6));
+        assert!(!state.stats().feedback_ready);
+        state.on_delivery_received(at(16), report(7));
+        assert!(state.stats().feedback_ready);
+        state.on_path_migrated(1200);
+        assert!(!state.stats().feedback_ready);
+        assert_eq!(state.stats().rtt_brakes, 2);
+        state.on_delivery_received(at(18), report(8));
+        assert!(!state.stats().feedback_ready);
+    }
+
+    #[test]
+    fn only_well_sampled_recent_feedback_can_trim_the_adaptive_budget() {
+        let t = Instant::now();
+        for mode in [FecMode::Adaptive, FecMode::Fixed] {
+            let mut state = FecState::new(Some(&test_cfg(mode)), false);
+            state.on_peer_v3_seen();
+            state.controller.loss_ewma = 0.1;
+            state.encoder.next_source_id = 5000;
+            let mut d = report(10);
+            state.on_delivery_received(t, d);
+            // Lifetime ratios still look good, but all three new windows were late.
+            for i in 1..=3 {
+                d.finalized_sources += 200;
+                d.recovered_stream_sources += 8;
+                state.on_delivery_received(t + Duration::from_secs(2 * i), d);
+            }
+            if mode == FecMode::Fixed {
+                assert_eq!(state.stats().feedback_scale, 1.0);
+                assert_eq!(state.stats().target_redundancy, 0.34);
+            } else {
+                assert_eq!(state.stats().feedback_scale, 0.9);
+                assert_eq!(state.stats().bulk_reason, "delivery_trim");
+            }
+            d.finalized_sources += 200;
+            d.recovered_stream_sources += 7;
+            state.on_delivery_received(t + Duration::from_secs(8), d);
+            assert_eq!(state.stats().feedback_scale, 1.0);
+            assert!(!state.stats().feedback_ready);
+        }
     }
 
     #[test]
@@ -2814,28 +3157,38 @@ mod tests {
             .on_source_received(0, Bytes::from_static(b"x"));
         let first = client.take_delivery(t).unwrap();
         assert_eq!(first.finalized_sources, 1);
-        client.decoder.record_stream_recovery(true);
-        client.decoder.record_stream_recovery(false);
+        client.decoder.record_stream_recovery(350);
+        client.decoder.record_stream_recovery(0);
+        assert_eq!(client.stats().useful_stream_bytes, 350);
         assert_eq!(client.take_delivery(t), None);
         let second = client.take_delivery(t + TELEMETRY_MIN_INTERVAL).unwrap();
         assert_eq!(second.timely_stream_sources, 1);
         assert_eq!(second.recovered_stream_sources, 2);
         assert_eq!(client.take_delivery(t + TELEMETRY_MIN_INTERVAL * 2), None);
         server.encoder.next_source_id = 4;
-        server.on_delivery_received(second);
-        server.on_delivery_received(first);
-        server.on_delivery_received(FecDelivery {
-            residual_sources: 1,
-            ..second
-        });
-        server.on_delivery_received(FecDelivery {
-            timely_stream_sources: 3,
-            ..second
-        });
-        server.on_delivery_received(FecDelivery {
-            finalized_sources: 5,
-            ..second
-        });
+        server.on_delivery_received(t, second);
+        server.on_delivery_received(t, first);
+        server.on_delivery_received(
+            t,
+            FecDelivery {
+                residual_sources: 1,
+                ..second
+            },
+        );
+        server.on_delivery_received(
+            t,
+            FecDelivery {
+                timely_stream_sources: 3,
+                ..second
+            },
+        );
+        server.on_delivery_received(
+            t,
+            FecDelivery {
+                finalized_sources: 5,
+                ..second
+            },
+        );
         assert_eq!(server.stats().peer_delivery, Some(second));
     }
 

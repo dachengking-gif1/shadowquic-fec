@@ -313,6 +313,8 @@ pub(super) struct SentPacket {
     pub(super) fec_source_id: Option<u64>,
     /// Whether this packet contains a `FEC_REPAIR` frame.
     pub(super) fec_repair: bool,
+    /// Bulk source data remained queued when this packet was built.
+    pub(super) bulk_backlogged: bool,
 }
 
 /// Represents one or more packets that are deemed lost.

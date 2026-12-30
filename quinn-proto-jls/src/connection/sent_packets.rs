@@ -233,6 +233,7 @@ mod tests {
             stream_frames: Default::default(),
             fec_source_id: None,
             fec_repair: false,
+            bulk_backlogged: false,
         }
     }
 

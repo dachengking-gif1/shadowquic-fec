@@ -54,6 +54,11 @@ canvas{width:100%;height:220px;display:block;margin-top:8px}
   <div class="card"><div class="label">Loopback UDP Self-Check</div><div id="vUdp" class="val">-</div><div id="vDrop" class="sub">oversized dropped: -</div></div>
 </div>
 <div class="charts">
+  <div class="card" style="grid-column:1/-1">
+    <div class="label">Adaptive bulk control · by connection</div>
+    <div id="vBulkControl" class="sub"></div>
+    <div id="vRepairYield" class="sub"></div>
+  </div>
   <div class="card">
     <div class="label">24h Physical Loss (%) vs Adaptive Redundancy (%)</div>
     <canvas id="cLoss" width="600" height="220"></canvas>
@@ -164,6 +169,12 @@ async function refreshAll(){
     document.getElementById("vUdp").style.color=health.udp_loopback_ok?"var(--green)":"var(--red)";
     document.getElementById("vDrop").textContent="oversized dropped: "+stats.dropped_oversized_repairs+" · repair pkt: "+((stats.max_repair_packet_rate??0)*100).toFixed(1)+"% · repair lost: "+((stats.max_repair_loss_rate??0)*100).toFixed(1)+"% ("+(stats.repair_packets_lost??0)+") · eff backoff: "+(stats.efficiency_backoff_events??0);
     updateMetrics(stats.metrics);
+    const controls = stats.bulk_control || [];
+    document.getElementById("vBulkControl").textContent=controls.map(c=>
+      `#${c.connection}: ${fmtRate(c.raw_target)} → ${fmtRate(c.target)} (${c.reason.replaceAll('_',' ')}; feedback ${c.feedback_ready ? c.feedback_scale.toFixed(2)+'×' : 'no sample'})`
+    ).join(' · ') || 'No active FEC sender';
+    const m=stats.metrics || {};
+    document.getElementById("vRepairYield").textContent=`Backoffs: RTT ${m.rtt_brakes??0}, repair loss ${m.repair_loss_backoffs??0}, plateau ${m.plateau_backoffs??0}, policer ${stats.policer_backoff_events??0} · Local new STREAM bytes / received repair bytes: ${fmtRate(m.local_repair_yield)}`;
     const samples=hist.samples||[];
     drawLines("cResidual",[
       {name:"Peer ↓ residual",color:"#d29922",data:samples.map(x=>percent(x.metrics?.peer?.residual_loss_rate))},

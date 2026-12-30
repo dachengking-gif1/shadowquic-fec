@@ -56,33 +56,31 @@ impl Assembler {
         Ok(())
     }
 
-    /// Whether a recovered STREAM frame would fill any bytes not already
-    /// received. Only called on repairs; ordered buffers may overlap.
-    pub(super) fn has_gap(&self, offset: u64, len: usize) -> bool {
+    /// Count only previously unseen bytes, before inserting a repaired frame.
+    /// Ordered buffers can overlap; unordered ranges also retain consumed data.
+    pub(super) fn missing_bytes(&self, offset: u64, len: usize) -> u64 {
+        if len == 0 || offset >= self.end {
+            return len as u64;
+        }
         let end = offset.saturating_add(len as u64);
-        if len == 0 {
-            return false;
-        }
-        if end > self.end {
-            return true;
-        }
         if let State::Unordered { recvd } = &self.state {
-            return !recvd.iter().any(|r| r.start <= offset && r.end >= end);
+            let covered: u64 = recvd
+                .iter()
+                .take_while(|r| r.start < end)
+                .map(|r| r.end.min(end).saturating_sub(r.start.max(offset)))
+                .sum();
+            return end - offset - covered;
         }
-        let mut covered = self.bytes_read.max(offset);
-        if covered >= end {
-            return false;
-        }
+        let mut cursor = self.bytes_read.max(offset);
+        let mut missing = 0;
         for buf in &self.data {
-            if buf.offset > covered {
+            if cursor >= end || buf.offset >= end {
                 break;
             }
-            covered = covered.max(buf.end());
-            if covered >= end {
-                return false;
-            }
+            missing += buf.offset.saturating_sub(cursor);
+            cursor = cursor.max(buf.end());
         }
-        true
+        missing + end.saturating_sub(cursor)
     }
 
     /// Get the the next chunk
@@ -439,17 +437,18 @@ mod test {
         a.insert(0, Bytes::from_static(b"abc"), 3).unwrap();
         a.insert(2, Bytes::from_static(b"cde"), 3).unwrap();
         a.insert(6, Bytes::from_static(b"gh"), 2).unwrap();
-        assert!(!a.has_gap(0, 5));
-        assert!(a.has_gap(2, 6));
-        assert!(!a.has_gap(5, 0));
+        assert_eq!(a.missing_bytes(0, 5), 0);
+        assert_eq!(a.missing_bytes(2, 6), 1);
+        assert_eq!(a.missing_bytes(0, 10), 3);
+        assert_eq!(a.missing_bytes(5, 0), 0);
         a.read(3, true).unwrap();
-        assert!(!a.has_gap(1, 4));
+        assert_eq!(a.missing_bytes(1, 4), 0);
         a.ensure_ordering(false).unwrap();
         while a.read(8, false).is_some() {}
-        assert!(!a.has_gap(6, 2));
-        assert!(a.has_gap(4, 3));
+        assert_eq!(a.missing_bytes(6, 2), 0);
+        assert_eq!(a.missing_bytes(4, 3), 1);
         a.insert(5, Bytes::from_static(b"f"), 1).unwrap();
-        assert!(!a.has_gap(0, 8));
+        assert_eq!(a.missing_bytes(0, 8), 0);
     }
 
     #[test]

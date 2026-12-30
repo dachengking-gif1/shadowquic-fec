@@ -320,7 +320,7 @@ impl StreamsState {
         &mut self,
         frame: frame::Stream,
         payload_len: usize,
-        timely: Option<&mut bool>,
+        useful: Option<&mut u64>,
     ) -> Result<ShouldTransmit, TransportError> {
         let id = frame.id;
         self.validate_receive_id(id).inspect_err(|_| {
@@ -343,11 +343,10 @@ impl StreamsState {
             return Ok(ShouldTransmit(false));
         }
 
-        if let Some(timely) = timely
-            && !*timely
+        if let Some(useful) = useful
             && !rs.stopped
         {
-            *timely = rs.assembler.has_gap(frame.offset, frame.data.len());
+            *useful += rs.assembler.missing_bytes(frame.offset, frame.data.len());
         }
         let (new_bytes, closed) =
             rs.ingest(frame, payload_len, self.data_recvd, self.local_max_data)?;
@@ -1182,7 +1181,7 @@ mod tests {
         let mut server = make(Side::Server);
         let id = StreamId::new(Side::Client, Dir::Uni, 0);
         let mut repair = |offset| {
-            let mut timely = false;
+            let mut useful = 0;
             let frame = frame::Stream {
                 id,
                 offset,
@@ -1190,14 +1189,14 @@ mod tests {
                 data: Bytes::from_static(b"aaa"),
             };
             let _ = server
-                .received_with_delivery(frame, 3, Some(&mut timely))
+                .received_with_delivery(frame, 3, Some(&mut useful))
                 .unwrap();
-            timely
+            useful
         };
-        assert!(repair(0)); // First data also opens this remote stream.
-        assert!(!repair(0));
-        assert!(repair(2));
-        assert!(!repair(1));
+        assert_eq!(repair(0), 3); // First data also opens this remote stream.
+        assert_eq!(repair(0), 0);
+        assert_eq!(repair(2), 2);
+        assert_eq!(repair(1), 0);
     }
 
     #[test]

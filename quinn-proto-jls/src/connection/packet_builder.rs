@@ -242,6 +242,8 @@ impl PacketBuilder {
             stream_frames: sent.stream_frames,
             fec_source_id: sent.fec_source_id,
             fec_repair: sent.fec_repair,
+            // Use send-time demand, not the queue state one RTT later at ACK time.
+            bulk_backlogged: matches!(fec_src, Some((_, _, false, false))),
         };
 
         conn.path

@@ -32,12 +32,34 @@ pub struct FecMetrics {
     pub udp_tx_bytes: u64,
     pub fec_overhead_tx_bytes: u64,
     pub fec_repair_tx_bytes: u64,
+    pub fec_repair_rx_bytes: u64,
+    pub useful_stream_rx_bytes: u64,
+    pub local_repair_yield: Option<f64>,
+    pub repair_loss_backoffs: u64,
+    pub plateau_backoffs: u64,
+    pub rtt_brakes: u64,
     pub overhead_rate: Option<f64>,
+}
+
+/// One sending connection; never combine maxima from different paths into a decision.
+#[derive(Debug, Clone, Serialize)]
+pub struct BulkControl {
+    pub connection: u64,
+    pub reason: &'static str,
+    pub raw_target: f32,
+    pub target: f32,
+    pub feedback_ready: bool,
+    pub feedback_scale: f32,
+    pub efficiency_scale: f32,
+    pub efficiency_floor_ms: u64,
+    pub bulk_backlogged: bool,
+    pub load_shift: bool,
 }
 
 /// Aggregated FEC + HARQ counters exposed by `GET /api/v1/fec_stats`.
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct FecStatsSnapshot {
+    pub bulk_control: Vec<BulkControl>,
     pub metrics: FecMetrics,
     pub active_connections: usize,
     pub active_fec_connections: usize,
@@ -144,6 +166,17 @@ mod inner {
 
     impl FecMetrics {
         fn add_conn(&mut self, s: &quinn::ConnectionStats) {
+            self.useful_stream_rx_bytes = self
+                .useful_stream_rx_bytes
+                .saturating_add(s.fec.useful_stream_bytes);
+            self.fec_repair_rx_bytes = self
+                .fec_repair_rx_bytes
+                .saturating_add(s.frame_rx.fec_repair_bytes);
+            self.repair_loss_backoffs = self
+                .repair_loss_backoffs
+                .saturating_add(s.fec.repair_backoffs);
+            self.plateau_backoffs = self.plateau_backoffs.saturating_add(s.fec.plateau_backoffs);
+            self.rtt_brakes = self.rtt_brakes.saturating_add(s.fec.rtt_brakes);
             self.local.add(s.fec.delivery);
             if let Some(peer) = s.fec.peer_delivery {
                 self.peer.add(peer);
@@ -163,7 +196,21 @@ mod inner {
             let fec_overhead_tx_bytes = self
                 .fec_overhead_tx_bytes
                 .saturating_sub(prev.fec_overhead_tx_bytes);
+            let useful_stream_rx_bytes = self
+                .useful_stream_rx_bytes
+                .saturating_sub(prev.useful_stream_rx_bytes);
+            let fec_repair_rx_bytes = self
+                .fec_repair_rx_bytes
+                .saturating_sub(prev.fec_repair_rx_bytes);
             Self {
+                useful_stream_rx_bytes,
+                fec_repair_rx_bytes,
+                local_repair_yield: rate(useful_stream_rx_bytes, fec_repair_rx_bytes),
+                repair_loss_backoffs: self
+                    .repair_loss_backoffs
+                    .saturating_sub(prev.repair_loss_backoffs),
+                plateau_backoffs: self.plateau_backoffs.saturating_sub(prev.plateau_backoffs),
+                rtt_brakes: self.rtt_brakes.saturating_sub(prev.rtt_brakes),
                 local: self.local.since(prev.local),
                 peer: self.peer.since(prev.peer),
                 udp_tx_bytes,
@@ -235,6 +282,7 @@ mod inner {
     impl RegistryState {
         fn build_snapshot(&self) -> FecStatsSnapshot {
             let mut out = FecStatsSnapshot {
+                bulk_control: Vec::new(),
                 metrics: self.closed.metrics,
                 active_connections: self.active.len(),
                 active_fec_connections: 0,
@@ -266,8 +314,22 @@ mod inner {
                 min_rtt_ms: 0.0,
             };
             let mut min_rtt = f32::INFINITY;
-            for conn in self.active.values() {
+            for (&connection, conn) in &self.active {
                 let s = conn.stats();
+                if s.fec.tx_active {
+                    out.bulk_control.push(super::BulkControl {
+                        connection,
+                        reason: s.fec.bulk_reason,
+                        raw_target: s.fec.raw_target,
+                        target: s.fec.target_redundancy,
+                        feedback_ready: s.fec.feedback_ready,
+                        feedback_scale: s.fec.feedback_scale,
+                        efficiency_scale: s.fec.efficiency_scale,
+                        efficiency_floor_ms: s.fec.efficiency_floor_ms,
+                        bulk_backlogged: s.fec.bulk_backlogged,
+                        load_shift: s.fec.load_shift,
+                    });
+                }
                 out.metrics.add_conn(&s);
                 if s.fec.tx_active || s.frame_rx.fec_src > 0 {
                     out.active_fec_connections += 1;
@@ -317,6 +379,7 @@ mod inner {
                     .total_goodput_bps
                     .saturating_add(s.fec.effective_goodput_bps);
             }
+            out.bulk_control.sort_unstable_by_key(|c| c.connection);
             out.metrics = out.metrics.since(FecMetrics::default());
             if min_rtt.is_finite() {
                 out.min_rtt_ms = min_rtt;
@@ -354,6 +417,11 @@ mod inner {
         });
         conn.udp_tx.bytes = 300;
         conn.frame_tx.fec_overhead_bytes = 60;
+        conn.frame_rx.fec_repair_bytes = 1000;
+        conn.fec.useful_stream_bytes = 375;
+        conn.fec.repair_backoffs = 2;
+        conn.fec.plateau_backoffs = 1;
+        conn.fec.rtt_brakes = 4;
         registry.closed.add_conn(&conn);
         let cur = registry.build_snapshot().metrics;
         assert_eq!(cur.peer.residual_loss_rate, Some(0.08));
@@ -363,6 +431,11 @@ mod inner {
         assert_eq!(interval.peer.residual_loss_rate, Some(0.0));
         assert_eq!(interval.peer.timely_repair_rate, Some(1.0));
         assert_eq!(interval.overhead_rate, Some(0.2));
+        assert_eq!(interval.local_repair_yield, Some(0.375));
+        assert_eq!(interval.repair_loss_backoffs, 2);
+        assert_eq!(interval.plateau_backoffs, 1);
+        assert_eq!(interval.rtt_brakes, 4);
+        assert_eq!(cur.since(cur).local_repair_yield, None);
         assert_eq!(interval.fec_repair_tx_bytes, 7);
         assert_eq!(cur.since(cur).overhead_rate, None);
         assert_eq!(cur.since(cur).peer.timely_repair_rate, None);
